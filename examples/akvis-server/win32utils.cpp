@@ -7,8 +7,25 @@ bool dummy_win32utils_cpp;
 #include <charconv>
 #include <stdexcept>
 
-#include "common/common.h"
 #include "win32utils.h"
+
+namespace {
+
+// Local copy: examples/common no longer exports utf16_to_utf8.
+std::string utf16_to_utf8(const std::wstring& wstr) {
+    if (wstr.empty()) {
+        return {};
+    }
+    int size = WideCharToMultiByte(CP_UTF8, 0, wstr.data(), (int)wstr.size(), nullptr, 0, nullptr, nullptr);
+    if (size <= 0) {
+        return {};
+    }
+    std::string result(size, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, wstr.data(), (int)wstr.size(), result.data(), size, nullptr, nullptr);
+    return result;
+}
+
+}  // namespace
 
 std::optional<std::wstring> win32_get_registry_wstring(HKEY hive, const wchar_t* key, const wchar_t* name) {
     using result_t = std::optional<std::wstring>;

@@ -2,16 +2,14 @@
 
 #include <algorithm>
 #include <cstring>
-#include <regex>
+#include <filesystem>
+#include <mutex>
 #include <string_view>
-#include <unordered_map>
+#include <vector>
 
 #include "async_jobs.h"
-#include "common/common.h"
-#include "common/media_io.h"
-#include "common/resource_owners.hpp"
 #include "my_server.h"
-#include "api/api.h"
+#include "vendor/log.h"
 
 namespace fs = std::filesystem;
 
@@ -39,14 +37,14 @@ static inline json j_opt_string(const std::string& s) {
         return json(nullptr);
 }
 
-json akvis_status(ServerRuntime& rt, const AsyncGenerationJob& job) {
+// AKVIS polling format (state = queued|run|done), kept for frontend compatibility.
+static json akvis_status(AkvisJobManager& mgr, const AkvisJob& job) {
     json j;
-    auto& mgr      = *rt.async_job_manager;
     j["id"]        = job.id;
     j["start_pos"] = job.start_pos;
     j["queued"]    = as_string(std::chrono::system_clock::from_time_t(job.created_at / 1000));
     switch (job.status) {
-        case AsyncJobStatus::Queued:
+        case AkvisJobStatus::Queued:
             j["state"] = "queued";
             j["pos"]   = -1;
             for (int i = 0, n = (int)mgr.queue.size(); i < n; ++i) {
@@ -56,28 +54,28 @@ json akvis_status(ServerRuntime& rt, const AsyncGenerationJob& job) {
                 }
             }
             break;
-        case AsyncJobStatus::Generating: {
+        case AkvisJobStatus::Generating: {
             std::lock_guard<std::mutex> lock(job.progress_mutex);
-            j["state"] = "run";
-            j["stage"] = j_opt_string(job.progress.stage);
+            j["state"]  = "run";
+            j["stage"]  = j_opt_string(job.progress.stage);
             j["p_step"] = 0;
             j["p_steps"] = 1;
             j["p_done"] = job.progress.completed;
             j["p_total"] = job.progress.total;
-            j["detail"]  = j_opt_string(job.detail);
+            j["detail"] = j_opt_string(job.detail);
             j["started"] = as_string(std::chrono::system_clock::from_time_t(job.started_at / 1000));
             break;
         }
-        case AsyncJobStatus::Cancelled:
-        case AsyncJobStatus::Failed:
-        case AsyncJobStatus::Completed:
+        case AkvisJobStatus::Cancelled:
+        case AkvisJobStatus::Failed:
+        case AkvisJobStatus::Completed:
             j["state"]     = "done";
             j["started"]   = as_string(std::chrono::system_clock::from_time_t(job.started_at / 1000));
             j["completed"] = as_string(std::chrono::system_clock::from_time_t(job.completed_at / 1000));
-            if (job.status == AsyncJobStatus::Cancelled) {
+            if (job.status == AkvisJobStatus::Cancelled) {
                 j["canceled"] = true;
             }
-            if (job.status == AsyncJobStatus::Failed) {
+            if (job.status == AkvisJobStatus::Failed) {
                 j["error_code"]    = job.error_code;
                 j["error_message"] = job.error_message;
             }
@@ -92,20 +90,20 @@ json akvis_status(ServerRuntime& rt, const AsyncGenerationJob& job) {
     return j;
 }
 
-void register_akvis_api_endpoints(httplib::Server& svr, ServerRuntime& rt) {
-    ServerRuntime* runtime = &rt;
+void register_akvis_api_endpoints(httplib::Server& svr, AkvisServerRuntime& runtime) {
+    AkvisServerRuntime* rt = &runtime;
 
-    svr.Get("/akvis/v1/models", [runtime](const httplib::Request&, httplib::Response& res) {
+    svr.Get("/akvis/v1/models", [rt](const httplib::Request&, httplib::Response& res) {
         try {
             res.set_header("Cache-Control", "no-cache");
-            if (runtime->svr_params->models_root_path.empty()) {
+            if (rt->server_params.models_root_path.empty()) {
                 report_error_json(res, "empty models root path");
                 return;
             }
 
-            auto models_list = [runtime](const std::string& subdir) {
+            auto models_list = [rt](const std::string& subdir) {
                 std::vector<std::string> res;
-                auto dir = as_u8(runtime->svr_params->models_root_path + "/" + subdir);
+                auto dir = fs::u8path(rt->server_params.models_root_path + "/" + subdir);
                 if (fs::exists(dir) && fs::is_directory(dir)) {
                     for (const auto& entry : fs::directory_iterator{dir}) {
                         if (entry.is_regular_file())
@@ -121,11 +119,20 @@ void register_akvis_api_endpoints(httplib::Server& svr, ServerRuntime& rt) {
                     r[s] = x;
             }
 
-            {
-                json lr = json::array();
-                std::lock_guard<std::mutex> lock(*runtime->lora_mutex);
-                for (const auto& e : *runtime->lora_cache)
-                    lr.push_back(e.path);
+            // LoRA files are scanned live; no cache to invalidate on reload.
+            // lora_model_dir may already be absolute after fix_relative_paths().
+            if (!rt->server_params.lora_model_dir.empty()) {
+                fs::path lora_dir = fs::u8path(rt->server_params.lora_model_dir);
+                if (lora_dir.is_relative()) {
+                    lora_dir = fs::u8path(rt->server_params.models_root_path) / lora_dir;
+                }
+                std::vector<std::string> lr;
+                if (fs::exists(lora_dir) && fs::is_directory(lora_dir)) {
+                    for (const auto& entry : fs::directory_iterator{lora_dir}) {
+                        if (entry.is_regular_file())
+                            lr.push_back(entry.path().filename().string());
+                    }
+                }
                 if (!lr.empty())
                     r["lora"] = std::move(lr);
             }
@@ -133,34 +140,36 @@ void register_akvis_api_endpoints(httplib::Server& svr, ServerRuntime& rt) {
             json c;
             auto fn = [&c](const char* tag, const std::string& fname) {
                 if (!fname.empty())
-                    c[tag] = as_string(fs::path(as_u8(fname)).filename().u8string());
+                    c[tag] = path_to_u8(fs::u8path(fname).filename());
             };
-            fn("control", runtime->ctx_params->control_net_path);
-            fn("diff", runtime->ctx_params->diffusion_model_path);
-            fn("llm", runtime->ctx_params->llm_path);
-            fn("srgan", runtime->ctx_params->esrgan_path);
-            fn("unet", runtime->ctx_params->model_path);
-            fn("vae", runtime->ctx_params->vae_path);
-            fn("clipv", runtime->ctx_params->clip_vision_path);
-            fn("ctrln", runtime->ctx_params->control_net_path);
-            fn("ipa", runtime->ctx_params->ip_adapter_path);
+            {
+                std::lock_guard<std::mutex> lock(rt->cfg_mtx);
+                const AkvisWorkload* w = rt->find_workload(rt->current_model);
+                if (w) {
+                    fn("model", w->model);
+                    fn("diff", w->diffusion_model);
+                    fn("llm", w->llm);
+                    fn("vae", w->vae);
+                    fn("clipv", w->clip_vision);
+                    fn("ctrln", w->control_net);
+                    fn("ipa", w->ip_adapter);
+                }
+            }
             if (!c.empty())
                 r["current"] = c;
 
-            auto rs = r.dump();
-            res.set_content(rs, "application/json");
+            res.set_content(r.dump(), "application/json");
         } catch (const std::exception& e) {
             report_server_error_json(res, e.what());
         }
     });
 
-    svr.Get("/akvis/v1/status", [runtime](const httplib::Request& req, httplib::Response& res) {
+    svr.Get("/akvis/v1/status", [rt](const httplib::Request&, httplib::Response& res) {
         try {
             res.set_header("Cache-Control", "no-cache");
-            // LOG_DEBUG("status requested for all");
 
-            AsyncJobManager& manager = *runtime->async_job_manager;
-            std::lock_guard<std::mutex> lock(manager.mutex);
+            AkvisJobManager& manager = *rt->job_mgr;
+            std::lock_guard<std::mutex> lock(manager.mtx);
 
             json j;
             json r = json::array();
@@ -173,7 +182,6 @@ void register_akvis_api_endpoints(httplib::Server& svr, ServerRuntime& rt) {
                 r.push_back(x);
             }
             j["queue"] = r;
-            r.clear();
 
             json c = json::array();
             json d = json::array();
@@ -183,19 +191,19 @@ void register_akvis_api_endpoints(httplib::Server& svr, ServerRuntime& rt) {
                     continue;
                 }
                 switch (v->status) {
-                    case AsyncJobStatus::Completed:
+                    case AkvisJobStatus::Completed:
                         d.push_back(k);
                         break;
-                    case AsyncJobStatus::Cancelled:
+                    case AkvisJobStatus::Cancelled:
                         c.push_back(k);
                         break;
-                    case AsyncJobStatus::Failed:
+                    case AkvisJobStatus::Failed:
                         f.push_back(k);
                         break;
-                    case AsyncJobStatus::Generating:
+                    case AkvisJobStatus::Generating:
                         j["generation"] = k;
                         break;
-                    case AsyncJobStatus::Queued:
+                    case AkvisJobStatus::Queued:
                         break;
                     default:
                         break;
@@ -205,17 +213,16 @@ void register_akvis_api_endpoints(httplib::Server& svr, ServerRuntime& rt) {
             j["completed"] = d;
             j["cancelled"] = c;
 
-            auto rs = j.dump();
-            res.set_content(rs, "application/json");
+            res.set_content(j.dump(), "application/json");
         } catch (const std::exception& e) {
             report_server_error_json(res, e.what());
         }
     });
 
-    svr.Get("/akvis/v1/status/:id", [runtime](const httplib::Request& req, httplib::Response& res) {
+    svr.Get("/akvis/v1/status/:id", [rt](const httplib::Request& req, httplib::Response& res) {
         auto job_id              = req.path_params.at("id");
-        AsyncJobManager& manager = *runtime->async_job_manager;
-        std::lock_guard<std::mutex> lock(manager.mutex);
+        AkvisJobManager& manager = *rt->job_mgr;
+        std::lock_guard<std::mutex> lock(manager.mtx);
         purge_expired_jobs(manager);
         auto it = manager.jobs.find(job_id);
         if (it == manager.jobs.end()) {
@@ -230,37 +237,42 @@ void register_akvis_api_endpoints(httplib::Server& svr, ServerRuntime& rt) {
         }
 
         res.status = 200;
-        res.set_content(akvis_status(*runtime, *it->second).dump(), "application/json");
+        res.set_content(akvis_status(manager, *it->second).dump(), "application/json");
     });
 
-    svr.Get("/akvis/v1/cancel/:id", [runtime](const httplib::Request& req, httplib::Response& res) {
+    svr.Get("/akvis/v1/cancel/:id", [rt](const httplib::Request& req, httplib::Response& res) {
         auto job_id = req.path_params.at("id");
-        runtime->sd_server->do_cancel(job_id, res);
+        do_cancel_job(*rt->job_mgr, job_id, res);
     });
 
-    svr.Get("/akvis/v1/reload", [runtime](const httplib::Request& req, httplib::Response& res) {
+    svr.Post("/akvis/v1/img_gen", [rt](const httplib::Request& req, httplib::Response& res) {
+        handle_img_gen_request(*rt, req, res, "/akvis/v1/status/");
+    });
+
+    svr.Get("/akvis/v1/reload", [rt](const httplib::Request&, httplib::Response& res) {
         try {
             LOG_VERBOSE("/akvis/v1/reload called");
             res.set_header("Cache-Control", "no-cache");
-            runtime->sd_server->drop_context();
-            // LOG_DEBUG("reload: context dropped");
-            runtime->sd_server->parse_config_and_args();
-            // LOG_DEBUG("reload: config parsed");
+            std::string error;
+            rt->reload_config(error);
             json r;
             r["result"] = "Context dropped, config reloaded";
             res.set_content(r.dump(), "application/json");
-            // LOG_DEBUG("reload: reply filled");
-            runtime->sd_server->stop(true);
-            // LOG_DEBUG("reload: stop() called");
+            // Rebind on the next loop iteration; the job queue is untouched.
+            if (rt->server) {
+                rt->server->stop(true);
+            }
         } catch (const std::exception& e) {
             report_server_error_json(res, e.what());
         }
     });
 
-    svr.Get("/akvis/v1/prepare", [runtime](const httplib::Request& req, httplib::Response& res) {
+    svr.Get("/akvis/v1/prepare", [rt](const httplib::Request&, httplib::Response& res) {
         try {
             res.set_header("Cache-Control", "no-cache");
-            runtime->sd_server->initialize_ctx();
+            if (rt->server) {
+                rt->server->initialize_ctx_async();
+            }
             json r;
             r["result"] = "OK";
             res.set_content(r.dump(), "application/json");
@@ -269,10 +281,10 @@ void register_akvis_api_endpoints(httplib::Server& svr, ServerRuntime& rt) {
         }
     });
 
-    svr.Get("/akvis/v1/free-resources", [runtime](const httplib::Request& req, httplib::Response& res) {
+    svr.Get("/akvis/v1/free-resources", [rt](const httplib::Request&, httplib::Response& res) {
         try {
             res.set_header("Cache-Control", "no-cache");
-            runtime->sd_server->drop_context();
+            rt->drop_context();
             json r;
             r["result"] = "OK";
             res.set_content(r.dump(), "application/json");
@@ -281,26 +293,28 @@ void register_akvis_api_endpoints(httplib::Server& svr, ServerRuntime& rt) {
         }
     });
 
-    svr.Get("/akvis/v1/config", [runtime](const httplib::Request& req, httplib::Response& res) {
+    svr.Get("/akvis/v1/config", [rt](const httplib::Request&, httplib::Response& res) {
         try {
             res.set_header("Cache-Control", "no-cache");
-            res.set_content(runtime->sd_server->json_cfg.dump(), "application/json");
+            json cfg;
+            {
+                std::lock_guard<std::mutex> lock(rt->cfg_mtx);
+                cfg = rt->json_cfg;
+            }
+            res.set_content(cfg.dump(), "application/json");
         } catch (const std::exception& e) {
             report_server_error_json(res, e.what());
         }
     });
 
-    auto list_workloads = [runtime](std::string tag, httplib::Response& res) {
+    auto list_workloads = [rt](std::string tag, httplib::Response& res) {
         try {
-            //LOG_DEBUG("list workloads for tag \"%s\"", tag.c_str());
             res.set_header("Cache-Control", "no-cache");
             json j = json::array();
-            auto ml = runtime->sd_server->json_cfg["models"];
-            for ( const auto& m: ml ) {
-                std::string t = m.contains("tag") ? m["tag"].get<std::string>() : std::string{};
-                std::string n = m["name"];
-                if (tag == t) {
-                    j.push_back(n);
+            std::lock_guard<std::mutex> lock(rt->cfg_mtx);
+            for (const auto& m : rt->workloads) {
+                if (tag == m.tag) {
+                    j.push_back(m.name);
                 }
             }
             res.set_content(j.dump(), "application/json");
@@ -310,7 +324,7 @@ void register_akvis_api_endpoints(httplib::Server& svr, ServerRuntime& rt) {
     };
 
     svr.Get("/akvis/v1/workloads", [list_workloads]([[maybe_unused]] const httplib::Request& req, httplib::Response& res) {
-        list_workloads( std::string{}, res );
+        list_workloads(std::string{}, res);
     });
 
     svr.Get("/akvis/v1/workloads/:tag", [list_workloads](const httplib::Request& req, httplib::Response& res) {

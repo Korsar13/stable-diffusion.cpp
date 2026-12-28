@@ -4,8 +4,8 @@
 #include <fstream>
 #include <iterator>
 
-void register_index_endpoints(httplib::Server& svr, const SDSvrParams& svr_params, const std::string& index_html) {
-    const std::string serve_html_path = svr_params.serve_html_path;
+void register_index_endpoints(httplib::Server& svr, const AkvisServerParams& server_params, const std::string& index_html) {
+    const std::string serve_html_path = server_params.serve_html_path;
     svr.Get("/", [serve_html_path, index_html](const httplib::Request&, httplib::Response& res) {
         if (!serve_html_path.empty()) {
             std::ifstream file(std::filesystem::u8path(serve_html_path));

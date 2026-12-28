@@ -8,8 +8,7 @@
 #include <vector>
 
 #include "my_server.h"
-#include "src/core/util.h"
-#include "src/core/ggml_extend_backend.h"
+#include "vendor/log.h"
 
 #ifdef HAVE_INDEX_HTML
 #include "frontend/dist/gen_index_html.h"
@@ -63,7 +62,7 @@ public:
         server.stop();
         write_info_event(L"Stopping server");
         auto t0 = std::chrono::system_clock::now();
-        while (server.rt.sd_ctx) {
+        while (server.runtime().ctx) {
             if (std::chrono::system_clock::now() - t0 > std::chrono::seconds(5))
                 break;
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
@@ -92,7 +91,7 @@ public:
     }
 
 private:
-    SdServer server;
+    AkvisServer server;
 };
 
 #else
@@ -116,7 +115,7 @@ const char* extract_config_from_args(int& argc, const char** argv) {
 
 int main(int argc, const char** argv) {
     if (argc > 1 && std::string(argv[1]) == "--version") {
-        std::cout << version_string() << "\n";
+        std::cout << "stable-diffusion.cpp version " << sd_version() << ", commit " << sd_commit() << "\n";
         return 0;
     }
 
@@ -134,7 +133,7 @@ int main(int argc, const char** argv) {
         }
 #endif  // _WIN32
 
-        SdServer server(argc, argv, config_filename);
+        AkvisServer server(argc, argv, config_filename);
         server.run();
     } catch (std::exception& ex) {
         LOG_ERROR("Exception caught: %s", ex.what());

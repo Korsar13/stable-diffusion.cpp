@@ -1,186 +1,44 @@
-// Extracted from main.cpp during server refactor.
-
 #include "async_jobs.h"
-#include "httplib.h"
 
 #include <algorithm>
 #include <chrono>
+#include <filesystem>
 #include <iomanip>
+#include <random>
 #include <sstream>
 #include <thread>
 
-#include "common/log.h"
-#include "common/media_io.h"
-#include "common/resource_owners.hpp"
-#include "my_server.h"
+#include "httplib.h"
+#include "vendor/gen_params.h"
+#include "vendor/log.h"
+#include "vendor/media_io.h"
+#include "vendor/resource_owners.hpp"
 
-class JobCancellationMonitor {
-    std::mutex mutex_;
-    std::condition_variable cv_;
-    bool done_ = false;
-    std::thread thread_;
+namespace fs = std::filesystem;
 
-public:
-    // The caller holds sd_ctx_mutex until this monitor has joined, keeping the
-    // context alive and preventing cancellation from reaching another request.
-    JobCancellationMonitor(sd_ctx_t* ctx, const AsyncGenerationJob& job)
-        : thread_([this, ctx, &job]() {
-              std::unique_lock<std::mutex> lock(mutex_);
-              while (!done_) {
-                  if (job.cancel_requested.load()) {
-                      // Each generation pass resets the library flag, including ADetailer.
-                      sd_cancel_generation(ctx, SD_CANCEL_ALL);
-                  }
-                  cv_.wait_for(lock, std::chrono::milliseconds(10), [this]() { return done_; });
-              }
-          }) {}
-
-    ~JobCancellationMonitor() {
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            done_ = true;
-        }
-        cv_.notify_one();
-        thread_.join();
-    }
-};
-
-static void preview_callback(int step, int frame_count, const sd_tensor_t* const* tensors, bool is_noisy, void* data) {
-    std::vector<SDImage> views;
-    for (int i = 0; i < frame_count; ++i)
-        views.push_back(tensor_image_view(tensors[i]));
-    SDImage* frames = views.data();
-    (void)is_noisy;
-    if (frame_count <= 0 || frames == nullptr || frames[0].data == nullptr) {
-        return;
-    }
-
-    AsyncGenerationJob* job      = static_cast<AsyncGenerationJob*>(data);
-    const SDImage& frame         = frames[0];
-    const sd_preview_info_t info = sd_get_preview_info();
-
-    auto image_bytes = encode_image_to_vector(EncodedImageFormat::PNG,
-                                              frame.data,
-                                              frame.width,
-                                              frame.height,
-                                              frame.channel,
-                                              "",
-                                              80);
-    if (image_bytes.empty()) {
-        return;
-    }
-
-    std::string b64 = base64_encode(image_bytes);
-    std::lock_guard<std::mutex> lock(job->preview_mutex);
-    job->preview_b64         = std::move(b64);
-    job->preview_step        = step < 0 ? -step : step;
-    job->preview_pass        = info.sample_pass;
-    job->preview_total_steps = info.total_steps;
-}
-
-static void clear_preview_callback() {
-    sd_set_preview_callback(nullptr, "none", 1, false, false, nullptr);
-}
-
-static void set_preview_callback(AsyncGenerationJob& job) {
-    const auto& mode = job.kind == AsyncJobKind::ImgGen ? job.img_gen.preview_mode : job.vid_gen.preview_mode;
-    if (mode == "none")
-        return;
-    int interval = job.kind == AsyncJobKind::ImgGen
-                       ? job.img_gen.preview_interval
-                       : job.vid_gen.preview_interval;
-    if (interval <= 0) {
-        interval = 1;
-    }
-    sd_set_preview_callback(preview_callback, mode.c_str(), interval, true, false, &job);
-}
-
-static void update_job_progress(AsyncGenerationJob& job, const char* stage, const char* detail = "", int sample_pass = -1, int64_t completed = 0, int64_t total = 0, const char* unit = "") {
-    std::lock_guard<std::mutex> lock(job.progress_mutex);
-    auto& progress = job.progress;
-    if (sample_pass < 0) {
-        sample_pass = progress.sample_pass;
-    }
-    if (progress.stage != stage || progress.detail != detail || progress.sample_pass != sample_pass) {
-        progress.stage_started = std::chrono::steady_clock::now();
-    }
-    progress.stage       = stage;
-    progress.detail      = detail;
-    progress.sample_pass = sample_pass;
-    progress.completed   = completed;
-    progress.total       = total;
-    progress.unit        = unit;
-}
-
-static void finish_job_progress(AsyncGenerationJob& job) {
-    std::lock_guard<std::mutex> lock(job.progress_mutex);
-    job.progress.finished = std::chrono::steady_clock::now();
-}
-
-class JobCallbacksGuard {
-    sd_ctx_t* ctx_;
-    AsyncGenerationJob& job_;
-    bool detailing_ = false;
-
-    static void progress_callback(const sd_generation_progress_t* progress, void* data) {
-        auto& guard = *static_cast<JobCallbacksGuard*>(data);
-        update_job_progress(guard.job_, guard.detailing_ ? "adetailer" : progress->stage,
-                            guard.detailing_ ? progress->stage : progress->detail,
-                            progress->sample_pass, progress->completed, progress->total, progress->unit);
-    }
-
-public:
-    JobCallbacksGuard(sd_ctx_t* ctx, AsyncGenerationJob& job)
-        : ctx_(ctx), job_(job) {
-        clear_preview_callback();
-        set_preview_callback(job);
-        sd_set_generation_progress_callback(ctx_, progress_callback, this);
-    }
-
-    ~JobCallbacksGuard() {
-        sd_set_generation_progress_callback(ctx_, nullptr, nullptr);
-        clear_preview_callback();
-    }
-
-    void begin_detailing() {
-        clear_preview_callback();
-        detailing_ = true;
-        update_job_progress(job_, "adetailer");
-    }
-
-    JobCallbacksGuard(const JobCallbacksGuard&)            = delete;
-    JobCallbacksGuard& operator=(const JobCallbacksGuard&) = delete;
-};
-
-const char* async_job_kind_name(AsyncJobKind kind) {
-    switch (kind) {
-        case AsyncJobKind::ImgGen:
-            return "img_gen";
-        case AsyncJobKind::VidGen:
-            return "vid_gen";
-        default:
-            return "img_gen";
-    }
-}
-
-const char* async_job_status_name(AsyncJobStatus status) {
+const char* async_job_status_name(AkvisJobStatus status) {
     switch (status) {
-        case AsyncJobStatus::Queued:
+        case AkvisJobStatus::Queued:
             return "queued";
-        case AsyncJobStatus::Generating:
+        case AkvisJobStatus::Generating:
             return "generating";
-        case AsyncJobStatus::Completed:
+        case AkvisJobStatus::Completed:
             return "completed";
-        case AsyncJobStatus::Failed:
+        case AkvisJobStatus::Failed:
             return "failed";
-        case AsyncJobStatus::Cancelled:
+        case AkvisJobStatus::Cancelled:
             return "cancelled";
         default:
             return "failed";
     }
 }
 
-void purge_expired_jobs(AsyncJobManager& manager) {
+std::shared_ptr<AkvisJob> AkvisJobManager::job_by_id(const std::string& id) {
+    auto it = jobs.find(id);
+    return it == jobs.end() ? nullptr : it->second;
+}
+
+void purge_expired_jobs(AkvisJobManager& manager) {
     const int64_t now = unix_timestamp_now_ms();
 
     for (auto it = manager.expired_jobs.begin(); it != manager.expired_jobs.end();) {
@@ -198,7 +56,7 @@ void purge_expired_jobs(AsyncJobManager& manager) {
             continue;
         }
 
-        int64_t ttl_seconds = job->status == AsyncJobStatus::Completed
+        int64_t ttl_seconds = job->status == AkvisJobStatus::Completed
                                   ? manager.completed_ttl_seconds
                                   : manager.failed_ttl_seconds;
         if (now - job->completed_at >= ttl_seconds * 1000) {
@@ -210,25 +68,46 @@ void purge_expired_jobs(AsyncJobManager& manager) {
     }
 }
 
-size_t count_pending_jobs(const AsyncJobManager& manager) {
+size_t count_pending_jobs(const AkvisJobManager& manager) {
     size_t pending = 0;
     for (const auto& entry : manager.jobs) {
-        if (entry.second->status == AsyncJobStatus::Queued ||
-            entry.second->status == AsyncJobStatus::Generating) {
+        if (entry.second->status == AkvisJobStatus::Queued ||
+            entry.second->status == AkvisJobStatus::Generating) {
             ++pending;
         }
     }
     return pending;
 }
 
-std::string make_async_job_id(AsyncJobManager& manager) {
-    std::ostringstream oss;
-    oss << "job_" << std::hex << unix_timestamp_now_ms() << "_" << std::setw(8)
-        << std::setfill('0') << manager.next_id++;
-    return oss.str();
+void akvis_update_progress(AkvisJob& job,
+                           const char* stage,
+                           const char* detail,
+                           int sample_pass,
+                           int64_t completed,
+                           int64_t total,
+                           const char* unit) {
+    std::lock_guard<std::mutex> lock(job.progress_mutex);
+    auto& progress = job.progress;
+    if (sample_pass < 0) {
+        sample_pass = progress.sample_pass;
+    }
+    if (progress.stage != stage || progress.detail != detail || progress.sample_pass != sample_pass) {
+        progress.stage_started = std::chrono::steady_clock::now();
+    }
+    progress.stage       = stage;
+    progress.detail      = detail;
+    progress.sample_pass = sample_pass;
+    progress.completed   = completed;
+    progress.total       = total;
+    progress.unit        = unit;
 }
 
-bool cancel_queued_job(AsyncJobManager& manager, AsyncGenerationJob& job) {
+void akvis_finish_job_progress(AkvisJob& job) {
+    std::lock_guard<std::mutex> lock(job.progress_mutex);
+    job.progress.finished = std::chrono::steady_clock::now();
+}
+
+bool cancel_queued_job(AkvisJobManager& manager, AkvisJob& job) {
     auto new_end = std::remove(manager.queue.begin(), manager.queue.end(), job.id);
     if (new_end == manager.queue.end()) {
         return false;
@@ -236,25 +115,20 @@ bool cancel_queued_job(AsyncJobManager& manager, AsyncGenerationJob& job) {
 
     manager.queue.erase(new_end, manager.queue.end());
     job.cancel_requested.store(true);
-    job.status       = AsyncJobStatus::Cancelled;
+    job.status       = AkvisJobStatus::Cancelled;
     job.completed_at = unix_timestamp_now_ms();
     job.result_images_b64.clear();
-    job.result_generation_info = nullptr;
-    job.result_media_b64.clear();
-    job.result_media_mime_type.clear();
-    job.result_frame_count = 0;
-    job.result_fps         = 0;
-    job.error_code         = "cancelled";
-    job.error_message      = "job cancelled by client";
-    finish_job_progress(job);
-    job.cv_done.notify_one();
+    job.result_parameters = json(nullptr);
+    job.error_code        = "cancelled";
+    job.error_message     = "job cancelled by client";
+    akvis_finish_job_progress(job);
     return true;
 }
 
-json make_async_job_json(const AsyncJobManager& manager, const AsyncGenerationJob& job) {
+json make_async_job_json(const AkvisJobManager& manager, const AkvisJob& job) {
     json result;
     result["id"]               = job.id;
-    result["kind"]             = async_job_kind_name(job.kind);
+    result["kind"]             = "img_gen";
     result["status"]           = async_job_status_name(job.status);
     result["cancel_requested"] = job.cancel_requested.load();
     result["created"]          = job.created_at;
@@ -280,7 +154,7 @@ json make_async_job_json(const AsyncJobManager& manager, const AsyncGenerationJo
         };
     }
 
-    if (job.status == AsyncJobStatus::Queued) {
+    if (job.status == AkvisJobStatus::Queued) {
         size_t position = 1;
         for (const auto& queued_id : manager.queue) {
             if (queued_id == job.id) {
@@ -291,34 +165,27 @@ json make_async_job_json(const AsyncJobManager& manager, const AsyncGenerationJo
         }
     }
 
-    if (job.status == AsyncJobStatus::Completed) {
-        if (job.kind == AsyncJobKind::VidGen) {
-            result["result"] = {
-                {"output_format", job.vid_gen.output_format},
-                {"mime_type", job.result_media_mime_type},
-                {"fps", job.result_fps},
-                {"frame_count", job.result_frame_count},
-                {"b64_json", job.result_media_b64},
-                {"generation_info", job.result_generation_info},
-            };
-        } else {
-            json images = json::array();
-            for (size_t i = 0; i < job.result_images_b64.size(); ++i) {
-                images.push_back({{"index", i}, {"b64_json", job.result_images_b64[i]}, {"generation_info", job.result_generation_info.at(i)}});
+    if (job.status == AkvisJobStatus::Completed) {
+        json images = json::array();
+        for (size_t i = 0; i < job.result_images_b64.size(); ++i) {
+            json info = nullptr;
+            if (job.result_parameters.is_array() && i < job.result_parameters.size()) {
+                info = job.result_parameters[i];
             }
-            result["result"] = {
-                {"output_format", job.img_gen.output_format},
-                {"images", images},
-            };
+            images.push_back({{"index", i}, {"b64_json", job.result_images_b64[i]}, {"generation_info", info}});
         }
+        result["result"] = {
+            {"output_format", job.output_format},
+            {"images", images},
+        };
         result["error"] = nullptr;
-    } else if (job.status == AsyncJobStatus::Failed ||
-               job.status == AsyncJobStatus::Cancelled) {
+    } else if (job.status == AkvisJobStatus::Failed ||
+               job.status == AkvisJobStatus::Cancelled) {
         result["result"] = nullptr;
         result["error"]  = {
             {"code",
              job.error_code.empty()
-                 ? (job.status == AsyncJobStatus::Cancelled ? "cancelled" : "generation_failed")
+                 ? (job.status == AkvisJobStatus::Cancelled ? "cancelled" : "generation_failed")
                  : job.error_code},
             {"message", job.error_message},
         };
@@ -327,188 +194,287 @@ json make_async_job_json(const AsyncJobManager& manager, const AsyncGenerationJo
         result["error"]  = nullptr;
     }
 
-    if (job.status == AsyncJobStatus::Generating) {
-        std::lock_guard<std::mutex> lock(job.preview_mutex);
-        if (!job.preview_b64.empty()) {
-            result["preview"] = {
-                {"pass", job.preview_pass},
-                {"step", job.preview_step},
-                {"total_steps", job.preview_total_steps},
-                {"b64_json", job.preview_b64},
-            };
-        }
-    }
-
     return result;
 }
 
-bool execute_img_gen_job(ServerRuntime& runtime,
-                         AsyncGenerationJob& job,
-                         std::vector<std::string>& output_images,
-                         json& output_info,
-                         std::string& error_message) {
-    output_info     = json::array();
-    SDOptPtr params = job.img_gen.to_image_opt();
+void do_cancel_job(AkvisJobManager& manager, const std::string& job_id, httplib::Response& res) {
+    std::lock_guard<std::mutex> lock(manager.mtx);
+    purge_expired_jobs(manager);
 
-    SDImageVec results;
-
-    {
-        std::lock_guard<std::mutex> lock(*runtime.sd_ctx_mutex);
-        if (job.cancel_requested.load()) {
-            return false;
+    auto it = manager.jobs.find(job_id);
+    if (it == manager.jobs.end()) {
+        if (manager.expired_jobs.find(job_id) != manager.expired_jobs.end()) {
+            res.status = 410;
+            res.set_content(R"({"error":"job expired"})", "application/json");
+        } else {
+            res.status = 404;
+            res.set_content(R"({"error":"job not found"})", "application/json");
         }
-        auto sd_ctx = runtime.sd_ctx.get();
-        JobCancellationMonitor cancellation(sd_ctx, job);
-        JobCallbacksGuard callbacks(sd_ctx, job);
-        PromptImageCallbackGuard prompt_images(sd_ctx, job.img_gen.gen_params);
-        sd_result_t* generated = nullptr;
-        if (!generate_sd_image(sd_ctx, params, &generated)){
-            error_message = "generate_sd_image failed";
-            return false;
-        }
-        results.adopt(generated, runtime.ctx_params->lora_model_dir);
-        if (job.cancel_requested.load()) {
-            return false;
-        }
-        if (!results.empty() && job.img_gen.adetailer_enabled && !runtime.default_gen_params->ad_model_path.empty()) {
-            callbacks.begin_detailing();
-            if (!apply_server_adetailer(runtime, job.img_gen, results)) {
-                error_message = "ADetailer failed";
-                return false;
-            }
-        }
+        return;
     }
 
-    const int num_results = results.count();
-    if (job.cancel_requested.load() || num_results <= 0) {
-        error_message = "generate_image returned no results";
-        return false;
+    auto& job = *it->second;
+    if (job.status == AkvisJobStatus::Queued) {
+        if (!cancel_queued_job(manager, job)) {
+            res.status = 409;
+            res.set_content(R"({"error":"job queue state changed before cancellation"})", "application/json");
+            return;
+        }
+        res.status = 200;
+        res.set_content(make_async_job_json(manager, job).dump(), "application/json");
+        return;
     }
 
-    EncodedImageFormat encoded_format = EncodedImageFormat::PNG;
-    if (job.img_gen.output_format == "jpeg") {
-        encoded_format = EncodedImageFormat::JPEG;
-    } else if (job.img_gen.output_format == "webp") {
-        encoded_format = EncodedImageFormat::WEBP;
+    if (job.status == AkvisJobStatus::Generating) {
+        // The worker polls this flag and requests cooperative DGL cancellation.
+        job.cancel_requested.store(true);
     }
 
-    update_job_progress(job, "encoding", "image", -1, 0, num_results, "images");
-    for (int i = 0; i < num_results; ++i) {
-        if (results[i].data == nullptr) {
-            continue;
+    res.status = 200;
+    res.set_content(make_async_job_json(manager, job).dump(), "application/json");
+}
+
+AkvisAddJobResult akvis_add_job(AkvisServerRuntime& runtime,
+                                AkvisImageGenRequest&& request,
+                                std::shared_ptr<AkvisJob>& job_out) {
+    AkvisJobManager& manager = *runtime.job_mgr;
+    std::lock_guard<std::mutex> lock(manager.mtx);
+    purge_expired_jobs(manager);
+
+    if (manager.jobs.count(request.id)) {
+        return AkvisAddJobResult::DuplicateId;
+    }
+    if (count_pending_jobs(manager) >= manager.max_pending_jobs) {
+        return AkvisAddJobResult::QueueFull;
+    }
+
+    auto job           = std::make_shared<AkvisJob>();
+    job->id            = request.id;
+    job->start_pos     = (int)manager.queue.size();
+    job->req           = std::move(request);
+    manager.jobs[job->id] = job;
+    manager.queue.push_back(job->id);
+    manager.cv.notify_one();
+    job_out = std::move(job);
+    return AkvisAddJobResult::Ok;
+}
+
+bool handle_img_gen_request(AkvisServerRuntime& runtime,
+                            const httplib::Request& req,
+                            httplib::Response& res,
+                            const std::string& poll_url) {
+    try {
+        if (req.body.empty()) {
+            res.status = 400;
+            res.set_content(R"({"error":"empty body"})", "application/json");
+            return true;
         }
 
-        const std::string metadata = job.img_gen.gen_params.embed_image_metadata
-                                         ? results.generation_info(i)
-                                         : "";
-        auto image_bytes           = encode_image_to_vector(encoded_format,
-                                                            results[i].data,
-                                                            results[i].width,
-                                                            results[i].height,
-                                                            results[i].channel,
-                                                            metadata,
-                                                            job.img_gen.output_compression);
-        if (image_bytes.empty()) {
-            continue;
+        const std::string id = req_id(req);
+        if (id.empty()) {
+            res.status = 400;
+            res.set_content(R"({"error":"missing Akvis-Request-ID header"})", "application/json");
+            return true;
         }
-        output_images.push_back(base64_encode(image_bytes));
-        output_info.push_back(json::parse(results.generation_info(i)));
-        update_job_progress(job, "encoding", "image", -1, i + 1, num_results, "images");
-    }
 
-    if (output_images.empty()) {
-        error_message = "generate_image returned empty encoded outputs";
-        return false;
-    }
+        AkvisImageGenRequest request;
+        request.id       = id;
+        request.req_body = req.body;
 
+        std::shared_ptr<AkvisJob> job;
+        switch (akvis_add_job(runtime, std::move(request), job)) {
+            case AkvisAddJobResult::Ok:
+                break;
+            case AkvisAddJobResult::DuplicateId:
+                res.status = 409;
+                res.set_content(R"({"error":"duplicate Akvis-Request-ID"})", "application/json");
+                return true;
+            case AkvisAddJobResult::QueueFull:
+                res.status = 429;
+                res.set_content(R"({"error":"job queue is full"})", "application/json");
+                return true;
+        }
+
+        json out;
+        out["id"]       = job->id;
+        out["kind"]     = "img_gen";
+        out["status"]   = async_job_status_name(job->status);
+        out["created"]  = job->created_at;
+        out["poll_url"] = poll_url + job->id;
+
+        res.status = 202;
+        res.set_content(out.dump(), "application/json");
+    } catch (const json::parse_error& e) {
+        res.status = 400;
+        res.set_content(json({{"error", "invalid json"}, {"message", e.what()}}).dump(), "application/json");
+    } catch (const std::exception& e) {
+        res.status = 500;
+        res.set_content(json({{"error", "server_error"}, {"message", e.what()}}).dump(), "application/json");
+    }
     return true;
 }
 
-bool execute_vid_gen_job(ServerRuntime& runtime,
-                         AsyncGenerationJob& job,
-                         std::string& output_media_b64,
-                         std::string& output_media_mime_type,
-                         int& output_frame_count,
-                         int& output_fps,
-                         json& output_info,
-                         std::string& error_message) {
-    SDOptPtr params = job.vid_gen.to_video_opt();
-    std::string str_params;
+namespace {
 
-    SDImageVec results;
-    int num_results          = 0;
-    SDAudio* generated_audio = nullptr;
+// Parses the stored request body, switches workloads and runs one generation.
+bool execute_akvis_job(AkvisServerRuntime& runtime,
+                       AkvisJob& job,
+                       std::vector<std::string>& output_images,
+                       json& output_info,
+                       std::string& error_message) {
+    if (job.cancel_requested.load()) {
+        error_message = "cancelled";
+        return false;
+    }
 
+    json body;
+    try {
+        body = json::parse(job.req.req_body);
+    } catch (...) {
+        error_message = "invalid request body";
+        return false;
+    }
+    if (!body.is_object()) {
+        error_message = "request body must be a JSON object";
+        return false;
+    }
+
+    const std::string model_name = body.value("model-name", "");
+
+    if (!runtime.switch_workload(model_name, error_message)) {
+        return false;
+    }
+
+    std::string current_model;
     {
-        std::lock_guard<std::mutex> lock(*runtime.sd_ctx_mutex);
-        if (job.cancel_requested.load()) {
+        std::lock_guard<std::mutex> lock(runtime.cfg_mtx);
+        current_model = runtime.current_model;
+    }
+    AkvisWorkload workload = runtime.get_workload(current_model);
+    if (workload.name.empty()) {
+        error_message = "no model configured";
+        return false;
+    }
+
+    const json constrained = runtime.apply_constrains(body, current_model);
+
+    AkvisGenerationParams params;
+    const auto resolve_lora = [&runtime](const std::string& path) -> std::string {
+        if (path.empty()) {
+            return {};
+        }
+        fs::path p{fs::u8path(path)};
+        if (p.is_absolute() || runtime.server_params.lora_model_dir.empty()) {
+            return path;
+        }
+        return path_to_u8(fs::u8path(runtime.server_params.lora_model_dir) / p);
+    };
+    if (!params.from_json_str(constrained.dump(), resolve_lora)) {
+        error_message = "invalid request body";
+        return false;
+    }
+
+    const AkvisRoute route = akvis_route_for(workload);
+    if (route == AkvisRoute::Dit &&
+        (workload.diffusion_model.empty() || workload.llm.empty() || workload.vae.empty())) {
+        error_message = "DiT workload requires diffusion-model, llm and vae";
+        return false;
+    }
+
+    AkvisDglParams dp;
+    dp.checkpoint      = workload.model;
+    dp.vae_path        = workload.resolved_vae();
+    dp.diffusion_model = workload.diffusion_model;
+    dp.llm             = workload.llm;
+    dp.clip_vision     = workload.clip_vision;
+    dp.ip_adapter      = workload.ip_adapter;
+    dp.control_net     = workload.control_net;
+    dp.family          = workload.family;
+
+    dp.prompt          = params.prompt;
+    dp.negative_prompt = params.negative_prompt;
+    dp.zero_negative   = route != AkvisRoute::Dit && params.negative_prompt.empty();
+
+    int64_t seed;
+    if (params.seed && *params.seed >= 0) {
+        seed = *params.seed;
+    } else {
+        std::random_device rd;
+        seed = rd();
+    }
+    dp.seed      = seed;
+    dp.width     = params.width.value_or(1024);
+    dp.height    = params.height.value_or(1024);
+    dp.steps     = params.sample_params.sample_steps.value_or(route == AkvisRoute::Dit ? 8 : 20);
+    dp.cfg_scale = params.sample_params.guidance.txt_cfg.value_or(1.0f);
+    dp.method    = params.sample_params.sample_method.value_or("euler");
+    dp.scheduler = params.sample_params.scheduler.value_or("discrete");
+    dp.rng_type  = "cpu";
+
+    // VAE tiling is always on; zero tile sizes mean auto-computed.
+    dp.tile_size_w    = params.vae_tiling_params.tile_size_w.value_or(0);
+    dp.tile_size_h    = params.vae_tiling_params.tile_size_h.value_or(0);
+    dp.target_overlap = params.vae_tiling_params.target_overlap.value_or(0.125f);
+
+    dp.ip_adapter_strength = params.ip_adapter_strength.value_or(1.0f);
+    dp.control_strength    = params.control_strength.value_or(1.0f);
+    for (const auto& [path, multiplier] : params.lora_map) {
+        dp.loras.emplace_back(path, static_cast<double>(multiplier));
+    }
+    dp.offload_to_cpu = runtime.server_params.offload_to_cpu;
+
+    job.output_format = normalize_output_format(body.value("output_format", "png"));
+    job.output_compression = body.value("output_compression", 100);
+    {
+        const auto formats = supported_img_output_formats(true);
+        if (std::find(formats.begin(), formats.end(), job.output_format) == formats.end()) {
+            error_message = "unsupported output_format: " + job.output_format;
             return false;
         }
-        auto sd_ctx = runtime.sd_ctx.get();
-        JobCancellationMonitor cancellation(sd_ctx, job);
-        JobCallbacksGuard callbacks(sd_ctx, job);
-        PromptImageCallbackGuard prompt_images(sd_ctx, job.vid_gen.gen_params);
-        sd_result_t* generated = nullptr;
-        if (generate_sd_video(sd_ctx, params, &generated)) {
-            output_fps      = sd_result_get_fps(generated);
-            generated_audio = retain_result_audio(generated);
-
-            results.adopt_video(generated, runtime.ctx_params->lora_model_dir);
-            output_info = json::parse(results.generation_info(0));
-            if (job.vid_gen.gen_params.embed_image_metadata)
-                str_params = results.generation_info(0);
-        }
-
     }
 
-    num_results = results.count();
-    if (job.cancel_requested.load() || num_results <= 0) {
-        free_sd_audio(generated_audio);
-        error_message = "generate_video returned no results";
+    job.detail = std::to_string(params.batch_count.value_or(1)) + "x[" +
+                 std::to_string(dp.width) + "x" + std::to_string(dp.height) + ";" +
+                 std::to_string(dp.steps) + "]";
+
+    akvis_update_progress(job, "executing");
+    output_images = runtime.generate_and_encode(workload,
+                                                route,
+                                                params,
+                                                dp,
+                                                job.output_format,
+                                                job.output_compression,
+                                                &job,
+                                                output_info,
+                                                error_message);
+    if (job.cancel_requested.load()) {
+        error_message = "cancelled";
         return false;
     }
-
-    update_job_progress(job, "encoding", "video");
-    std::vector<uint8_t> video_bytes = create_video_from_sd_images_to_vector(job.vid_gen.output_format,
-                                                                             results.data(),
-                                                                             num_results,
-                                                                             output_fps,
-                                                                             job.vid_gen.output_compression,
-                                                                             generated_audio,
-                                                                             str_params);
-    free_sd_audio(generated_audio);
-    if (video_bytes.empty()) {
-        error_message = "failed to encode generated video container";
+    if (output_images.empty() && error_message.empty()) {
+        error_message = "generation returned no results";
         return false;
     }
-
-    output_media_b64       = base64_encode(video_bytes);
-    output_media_mime_type = video_mime_type(job.vid_gen.output_format);
-    output_frame_count     = num_results;
-    return true;
+    return !output_images.empty();
 }
 
-void async_job_worker(ServerRuntime& runtime) {
-    AsyncJobManager& manager = *runtime.async_job_manager;
-    LOG_DEBUG("async_job_worker: START runtime = %p, manager = %p, cv = %p, waiting", &runtime, &manager, &(manager.cv));
+}  // namespace
+
+void async_job_worker(AkvisServerRuntime& runtime) {
+    AkvisJobManager& manager = *runtime.job_mgr;
 
     while (true) {
-        std::shared_ptr<AsyncGenerationJob> job;
+        std::shared_ptr<AkvisJob> job;
         {
-            std::unique_lock<std::mutex> lock(manager.mutex);
-            LOG_DEBUG("async_job_worker: manager = %p, cv = %p, waiting", &manager, &(manager.cv));
-            manager.cv.wait(lock, [&manager]() {
-                return manager.waiting_done();
-            });
+            std::unique_lock<std::mutex> lock(manager.mtx);
+            manager.cv.wait(lock, [&]() { return manager.stop || !manager.queue.empty(); });
 
             if (manager.stop && manager.queue.empty()) {
-                LOG_VERBOSE("async_job_worker: STOP signaled, queue is empty, exiting");
                 break;
             }
 
             purge_expired_jobs(manager);
             if (manager.queue.empty()) {
-                LOG_DEBUG("async_job_worker: queue is empty, loop");
                 continue;
             }
 
@@ -517,184 +483,47 @@ void async_job_worker(ServerRuntime& runtime) {
 
             auto it = manager.jobs.find(job_id);
             if (it == manager.jobs.end()) {
-                LOG_WARN("async_job_worker: job_id = %s NOT FOUND in manager.jobs", job_id.c_str());
-                if (runtime.svr_params->log_level <= SD_LOG_DEBUG) {
-                    LOG_DEBUG("manager.jobs: [");
-                    for ( const auto& [k,v]: manager.jobs )
-                        LOG_DEBUG("%s : %s", k.c_str(), v->detail.c_str() );
-                    LOG_DEBUG("] // manager.jobs");
-                }
                 continue;
             }
 
-
             job             = it->second;
-            job->status     = AsyncJobStatus::Generating;
+            job->status     = AkvisJobStatus::Generating;
             job->started_at = unix_timestamp_now_ms();
-            update_job_progress(*job, "waiting");
-            LOG_DEBUG("async_job_worker: job_id = %s, detail: %s", job_id.c_str(), job->detail.c_str() );
+            akvis_update_progress(*job, "waiting");
         }
 
-        runtime.sd_server->tick_count = 0;
         std::vector<std::string> output_images;
         json output_info;
-        std::string output_media_b64;
-        std::string output_media_mime_type;
-        int output_frame_count = 0;
-        int output_fps         = 0;
         std::string error_message;
-        bool ok = false;
-
-        json body = json::parse(job->img_gen.req_body);
-        if (job->kind == AsyncJobKind::ImgGen) {
-            ok = parse_img_gen_request(body, runtime, job->img_gen, error_message);
-            if (!ok && error_message.empty()) {
-                error_message = "parse_img_gen_request failed";
-                LOG_ERROR("async_job_worker: FAILED %s : %s", job->id.c_str(), error_message.c_str());
-            } else {
-                job->detail = runtime.sd_server->gen_detail(job->img_gen.gen_params);
-                ok = execute_img_gen_job(runtime, *job, output_images, output_info, error_message);
-            }
-#if 0
-        } else if (job->kind == AsyncJobKind::VidGen) {
-            ok = execute_vid_gen_job(runtime,
-                                     *job,
-                                     output_media_b64,
-                                     output_media_mime_type,
-                                     output_frame_count,
-                                     output_fps,
-                                     output_info,
-                                     error_message);
-#endif
-        } else {
-            error_message = "unsupported job kind";
-        }
+        const bool ok = execute_akvis_job(runtime, *job, output_images, output_info, error_message);
 
         {
-            std::lock_guard<std::mutex> lock(manager.mutex);
+            std::lock_guard<std::mutex> lock(manager.mtx);
             auto it = manager.jobs.find(job->id);
             if (it == manager.jobs.end()) {
-                LOG_ERROR("async_job_worker: processed %s not found in jobs", job->id.c_str());
                 continue;
             }
 
             job->completed_at = unix_timestamp_now_ms();
-            finish_job_progress(*job);
+            akvis_finish_job_progress(*job);
             if (job->cancel_requested.load()) {
-                job->status        = AsyncJobStatus::Cancelled;
+                job->status        = AkvisJobStatus::Cancelled;
                 job->error_code    = "cancelled";
                 job->error_message = "job cancelled by client";
             } else if (ok) {
-                job->status                 = AsyncJobStatus::Completed;
-                job->result_images_b64      = std::move(output_images);
-                job->result_generation_info = std::move(output_info);
-                job->result_media_b64       = std::move(output_media_b64);
-                job->result_media_mime_type = std::move(output_media_mime_type);
-                job->result_frame_count     = output_frame_count;
-                job->result_fps             = output_fps;
+                job->status             = AkvisJobStatus::Completed;
+                job->result_images_b64  = std::move(output_images);
+                job->result_parameters  = std::move(output_info);
                 job->error_code.clear();
                 job->error_message.clear();
             } else {
-                job->status        = AsyncJobStatus::Failed;
-                job->error_code    = "generation_failed";
-                job->error_message = error_message.empty() ? "unknown generation error" : error_message;
+                job->status            = AkvisJobStatus::Failed;
+                job->error_code        = "generation_failed";
+                job->error_message     = error_message.empty() ? "unknown generation error" : error_message;
                 job->result_images_b64.clear();
-                job->result_generation_info = nullptr;
-                job->result_media_b64.clear();
-                job->result_media_mime_type.clear();
-                job->result_frame_count = 0;
-                job->result_fps         = 0;
-                LOG_ERROR("async_job_worker: FAILED %s : %s", job->id.c_str(), job->error_message.c_str());
+                job->result_parameters = json(nullptr);
             }
-
-            purge_expired_jobs(manager);
+            runtime.last_activity_ms.store(unix_timestamp_now_ms());
         }
-        job->cv_done.notify_one();
-        runtime.sd_server->tick_count = 0;
     }
-    LOG_DEBUG("async_job_worker: EXITING");
-}
-
-static std::shared_ptr<AsyncGenerationJob> async_add_job_internal(ServerRuntime& runtime, std::shared_ptr<AsyncGenerationJob> job) {
-    AsyncJobManager& manager = *runtime.async_job_manager;
-    job->status              = AsyncJobStatus::Queued;
-    job->created_at          = unix_timestamp_now_ms();
-    {
-        std::lock_guard<std::mutex> lock(manager.mutex);
-        purge_expired_jobs(manager);
-        size_t pending_count = count_pending_jobs(manager);
-        if (pending_count >= manager.max_pending_jobs) {
-            return nullptr;
-        }
-        if (job->id.empty()) {
-            job->id = make_async_job_id(manager);
-        }
-        job->start_pos        = (int)pending_count;
-        manager.jobs[job->id] = job;
-        manager.queue.push_back(job->id);
-        job->status     = AsyncJobStatus::Queued;
-        job->started_at = unix_timestamp_now_ms();
-        update_job_progress(*job, "waiting");
-    }
-    LOG_DEBUG("async_add_job_internal: runtime = %p, manager = %p, cv = %p notify_one", &runtime, &manager, &(manager.cv));
-    manager.cv.notify_one();
-
-    return job;
-}
-
-std::shared_ptr<AsyncGenerationJob> async_add_job(ServerRuntime& runtime, ImgGenJobRequest&& request) {
-    std::shared_ptr<AsyncGenerationJob> job = std::make_shared<AsyncGenerationJob>();
-    job->id                                 = request.id;
-    job->kind                               = AsyncJobKind::ImgGen;
-    job->img_gen                            = std::move(request);
-    //job->detail                             = "";
-    return async_add_job_internal(runtime, std::move(job));
-}
-
-std::shared_ptr<AsyncGenerationJob> async_add_job(ServerRuntime& runtime, VidGenJobRequest&& request) {
-    std::shared_ptr<AsyncGenerationJob> job = std::make_shared<AsyncGenerationJob>();
-    job->id                                 = request.id;
-    job->kind                               = AsyncJobKind::VidGen;
-    job->vid_gen                            = std::move(request);
-    // job->detail                             = runtime.sd_server->gen_detail(request.gen_params);
-    return async_add_job_internal(runtime, std::move(job));
-}
-
-void async_wait_job(ServerRuntime& runtime, const std::shared_ptr<AsyncGenerationJob>& job) {
-    AsyncJobManager& manager = *runtime.async_job_manager;
-    std::unique_lock<std::mutex> lock(manager.mutex);
-    auto j = job.get();
-    job->cv_done.wait(lock, [j]() { return j->status != AsyncJobStatus::Queued && j->status != AsyncJobStatus::Generating; });
-}
-
-bool execute_sync(ServerRuntime& runtime, ImgGenJobRequest&& request, std::vector<std::string>& b64, httplib::Response& res) {
-    auto job = async_add_job(runtime, std::move(request));
-    if (!job) {
-        res.status = 429;
-        res.set_content(R"({"error":"job queue is full"})", "application/json");
-        return false;
-    }
-    async_wait_job(runtime, job);
-    if (job->status != AsyncJobStatus::Completed) {
-        res.status = 500;
-        json err;
-        auto ec = job->error_code;
-        if (ec.empty()) {
-            ec = job->status == AsyncJobStatus::Cancelled ? "canceled" : "generation_failed";
-        }
-        err["error"]   = ec;
-        err["message"] = job->error_message;
-        res.set_content(err.dump(), "application/json");
-        return false;
-    }
-    // поскольку тут асинхронные запросы не предполагаются,
-    // сохранение результата для выдачи по /sdcpp/v1/jobs/... не нужно
-    b64 = std::move(job->result_images_b64);
-    return true;
-}
-
-bool AsyncJobManager::waiting_done() const noexcept {
-    bool res = stop || !queue.empty();
-    LOG_DEBUG("%s", res ? "AsyncJobManager: waiting done" : "AsyncJobManager: waiting..." );
-    return res;
 }

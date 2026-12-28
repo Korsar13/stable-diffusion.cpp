@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -14,12 +15,7 @@
 
 namespace httplib { struct Request; struct Response; }
 
-enum class AsyncJobKind {
-    ImgGen,
-    VidGen,
-};
-
-enum class AsyncJobStatus {
+enum class AkvisJobStatus {
     Queued,
     Generating,
     Completed,
@@ -27,88 +23,90 @@ enum class AsyncJobStatus {
     Cancelled,
 };
 
-const char* async_job_kind_name(AsyncJobKind kind);
-const char* async_job_status_name(AsyncJobStatus status);
+const char* async_job_status_name(AkvisJobStatus status);
 
-struct AsyncJobProgress {
+struct AkvisJobProgress {
     std::string stage = "queued";
     std::string detail;
     std::string unit;
-    int sample_pass                                     = 0;
-    int64_t completed                                   = 0;
-    int64_t total                                       = 0;
-    std::chrono::steady_clock::time_point stage_started = std::chrono::steady_clock::now();
+    int sample_pass   = 0;
+    int64_t completed = 0;
+    int64_t total     = 0;
     std::chrono::steady_clock::time_point finished{};
+    std::chrono::steady_clock::time_point stage_started = std::chrono::steady_clock::now();
 };
 
-struct AsyncGenerationJob {
-    std::string id;
+struct AkvisJob {
+    std::string id;       // Akvis-Request-ID
     std::string detail;
-    int start_pos         = 0;
-    AsyncJobKind kind     = AsyncJobKind::ImgGen;
-    AsyncJobStatus status = AsyncJobStatus::Queued;
+    int start_pos         = 0;  // pending count at enqueue time
+    AkvisJobStatus status = AkvisJobStatus::Queued;
     std::atomic<bool> cancel_requested{false};
     int64_t created_at   = unix_timestamp_now_ms();
     int64_t started_at   = 0;
     int64_t completed_at = 0;
-    ImgGenJobRequest img_gen;
-    VidGenJobRequest vid_gen;
+    AkvisImageGenRequest req;
+    std::string output_format     = "png";
+    int output_compression        = 100;
     std::vector<std::string> result_images_b64;
-    json result_generation_info;
-    std::string result_media_b64;
-    std::string result_media_mime_type;
-    int result_frame_count = 0;
-    int result_fps         = 0;
+    json result_parameters;  // echo of the effective generation parameters
     std::string error_code;
     std::string error_message;
     std::condition_variable cv_done;
     mutable std::mutex progress_mutex;
-    AsyncJobProgress progress;
-    mutable std::mutex preview_mutex;
-    std::string preview_b64;
-    int preview_pass        = 0;
-    int preview_step        = 0;
-    int preview_total_steps = 0;
+    AkvisJobProgress progress;
 };
 
-struct AsyncJobManager {
-    std::mutex mutex;
+class AkvisJobManager {
+public:
+    std::mutex mtx;
     std::condition_variable cv;
-    std::unordered_map<std::string, std::shared_ptr<AsyncGenerationJob>> jobs;
-    std::unordered_map<std::string, int64_t> expired_jobs;
-    std::deque<std::string> queue;
-    uint64_t next_id              = 0;
+    std::deque<std::string> queue;  // job ids, front runs first
+    std::unordered_map<std::string, std::shared_ptr<AkvisJob>> jobs;
+    std::unordered_map<std::string, int64_t> expired_jobs;  // id -> expiry timestamp (ms)
     bool stop                     = false;
     size_t max_pending_jobs       = 64;
     int64_t completed_ttl_seconds = 600;
     int64_t failed_ttl_seconds    = 600;
-    bool waiting_done() const noexcept;
+
+    std::shared_ptr<AkvisJob> job_by_id(const std::string& id);
 };
 
-void purge_expired_jobs(AsyncJobManager& manager);
-size_t count_pending_jobs(const AsyncJobManager& manager);
-std::string make_async_job_id(AsyncJobManager& manager);
-bool cancel_queued_job(AsyncJobManager& manager, AsyncGenerationJob& job);
-json make_async_job_json(const AsyncJobManager& manager, const AsyncGenerationJob& job);
-bool execute_img_gen_job(ServerRuntime& runtime,
-                         AsyncGenerationJob& job,
-                         std::vector<std::string>& output_images,
-                         json& output_info,
-                         std::string& error_message);
-bool execute_vid_gen_job(ServerRuntime& runtime,
-                         AsyncGenerationJob& job,
-                         std::string& output_media_b64,
-                         std::string& output_media_mime_type,
-                         int& output_frame_count,
-                         int& output_fps,
-                         json& output_info,
-                         std::string& error_message);
-void async_job_worker(ServerRuntime& runtime);
+void purge_expired_jobs(AkvisJobManager& manager);
+size_t count_pending_jobs(const AkvisJobManager& manager);
+bool cancel_queued_job(AkvisJobManager& manager, AkvisJob& job);
+json make_async_job_json(const AkvisJobManager& manager, const AkvisJob& job);
 
-std::shared_ptr<AsyncGenerationJob> async_add_job(ServerRuntime& runtime, ImgGenJobRequest&& request);
-std::shared_ptr<AsyncGenerationJob> async_add_job(ServerRuntime& runtime, VidGenJobRequest&& request);
-void async_wait_job(ServerRuntime& runtime, const std::shared_ptr<AsyncGenerationJob>& job);
+// Progress updates; safe from the DGL progress callback thread (which is the worker itself).
+void akvis_update_progress(AkvisJob& job,
+                           const char* stage,
+                           const char* detail = "",
+                           int sample_pass    = -1,
+                           int64_t completed  = 0,
+                           int64_t total      = 0,
+                           const char* unit   = "");
+void akvis_finish_job_progress(AkvisJob& job);
 
-bool execute_sync(ServerRuntime& runtime, ImgGenJobRequest&& request, std::vector<std::string>& b64, httplib::Response& res);
+// Shared cancellation handler for /akvis/v1/cancel/:id and /sdcpp/v1/jobs/:id/cancel.
+void do_cancel_job(AkvisJobManager& manager, const std::string& job_id, httplib::Response& res);
 
-bool parse_img_gen_request(const json& body, ServerRuntime& runtime, ImgGenJobRequest& request, std::string& error_message); // routes_sdcpp.cpp
+enum class AkvisAddJobResult {
+    Ok,
+    QueueFull,
+    DuplicateId,
+};
+
+// Enqueues a job; on rejection job_out stays null and the result says why.
+AkvisAddJobResult akvis_add_job(AkvisServerRuntime& runtime,
+                                AkvisImageGenRequest&& request,
+                                std::shared_ptr<AkvisJob>& job_out);
+
+// Single worker thread: parses each request body, switches workloads and runs generation.
+void async_job_worker(AkvisServerRuntime& runtime);
+
+// Shared handler for POST /akvis/v1/img_gen and POST /sdcpp/v1/img_gen (routes_akvis.cpp).
+// poll_url is the prefix of the job polling endpoint reported in the 202 response.
+bool handle_img_gen_request(AkvisServerRuntime& runtime,
+                            const httplib::Request& req,
+                            httplib::Response& res,
+                            const std::string& poll_url = "/akvis/v1/status/");
