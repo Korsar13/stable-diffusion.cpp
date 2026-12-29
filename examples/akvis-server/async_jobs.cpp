@@ -469,12 +469,18 @@ void async_job_worker(AkvisServerRuntime& runtime) {
             job->status     = AkvisJobStatus::Generating;
             job->started_at = unix_timestamp_now_ms();
             akvis_update_progress(*job, "waiting");
+            LOG_INFO("job %s: generating", job->id.c_str());
         }
 
         std::vector<std::string> output_images;
         json output_info;
         std::string error_message;
         const bool ok = execute_akvis_job(runtime, *job, output_images, output_info, error_message);
+
+        if (!ok && !job->cancel_requested.load()) {
+            LOG_ERROR("job %s failed: %s", job->id.c_str(),
+                      error_message.empty() ? "unknown generation error" : error_message.c_str());
+        }
 
         {
             std::lock_guard<std::mutex> lock(manager.mtx);
@@ -490,6 +496,7 @@ void async_job_worker(AkvisServerRuntime& runtime) {
                 job->result_parameters  = std::move(output_info);
                 job->error_code.clear();
                 job->error_message.clear();
+                LOG_INFO("job %s: completed, %zu image(s)", job->id.c_str(), job->result_images_b64.size());
             } else {
                 job->status            = AkvisJobStatus::Failed;
                 job->error_code        = "generation_failed";

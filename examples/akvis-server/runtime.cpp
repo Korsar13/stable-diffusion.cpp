@@ -784,6 +784,7 @@ std::vector<std::string> AkvisServerRuntime::generate_and_encode(const AkvisWork
             auto it = ipa_cache.find(key);
             if (it == ipa_cache.end()) {
                 const std::string source = akvis_dgl::make_ipa_tokens_script(dgl_params);
+                LOG_DEBUG("dgl source (%zu bytes):\n%s\n--- end of dgl source ---", source.size(), source.c_str());
                 sd_dgl_tensor_input_t token_inputs[] = {{"reference", ipa_reference.get()}};
                 sd_dgl_result_t* result              = nullptr;
                 auto st                              = sd_dgl_run(ctx.get(), source.c_str(), token_inputs, 1, &result);
@@ -850,6 +851,8 @@ std::vector<std::string> AkvisServerRuntime::generate_and_encode(const AkvisWork
                 source = akvis_dgl::make_ipa_main_script(dp);
                 break;
         }
+
+        LOG_DEBUG("dgl source (%zu bytes):\n%s\n--- end of dgl source ---", source.size(), source.c_str());
 
         sd_dgl_result_t* result = nullptr;
         auto st                  = sd_dgl_run(ctx.get(), source.c_str(), inputs.data(), inputs.size(), &result);

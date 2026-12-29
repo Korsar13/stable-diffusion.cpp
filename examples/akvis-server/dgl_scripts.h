@@ -58,9 +58,11 @@ struct AkvisDglParams {
 namespace akvis_dgl {
 
 // Named arguments shared by every load_* builtin and ip_adapter::load/controlnet::load.
-inline std::string loader_args(const AkvisDglParams& p) {
+// with_family = false matches the ip-adapter reference scripts, which load the vision
+// encoder without an explicit family.
+inline std::string loader_args(const AkvisDglParams& p, bool with_family = true) {
     std::string args;
-    if (!p.family.empty()) {
+    if (with_family && !p.family.empty()) {
         args += ", family = " + dgl_str(p.family);
     }
     if (p.offload_to_cpu) {
@@ -146,7 +148,7 @@ inline std::string make_dit_script(const AkvisDglParams& p) {
     start = add_noise(predict, base, tensor::randn_like(base, rng = rng), sigma = sigmas[0])
     latent = sample(start, sigmas, predict = predict, method = method, rng = rng)
     image = vae_decode(vae, dit_to_vae_latents(vae, latent))" +
-          vae_tiling_arg(p) + R"(
+          vae_tiling_arg(p) + ")" + R"(
     return {image = image}
 }
 )";
@@ -203,7 +205,7 @@ inline std::string make_sdxl_script(const AkvisDglParams& p) {
     start = add_noise(guided, base, tensor::randn_like(base, rng = rng), sigma = sigmas[0])
     latent = sample(start, sigmas, predict = guided, method = method, rng = rng)
     image = vae_decode(vae, unet_to_vae_latents(vae, latent))" +
-          vae_tiling_arg(p) + R"(
+          vae_tiling_arg(p) + ")" + R"(
     return {image = image}
 }
 )";
@@ -218,7 +220,7 @@ inline std::string make_ipa_tokens_script(const AkvisDglParams& p) {
     s += "    vision_encoder_path = " + dgl_str(p.clip_vision) + "\n";
     s += "    ip_adapter_path = " + dgl_str(p.ip_adapter) + "\n";
     s += "}\n\nfn main(reference) {\n";
-    s += "    vision = load_vision_encoder(vision_encoder_path" + loader_args(p) + ")\n";
+    s += "    vision = load_vision_encoder(vision_encoder_path" + loader_args(p, false) + ")\n";
     s += "    adapter = ip_adapter::load(ip_adapter_path" + loader_args(p) + ")\n";
     s += R"(    embedding = encode_vision(vision, reference, pooled = true)
     positive = ip_adapter::project(adapter, embedding)
@@ -306,7 +308,7 @@ inline std::string make_ipa_main_script(const AkvisDglParams& p) {
     start = add_noise(guided, base, tensor::randn_like(base, rng = rng), sigma = sigmas[0])
     latent = sample(start, sigmas, predict = guided, method = method, rng = rng)
     image = vae_decode(vae, unet_to_vae_latents(vae, latent))" +
-          vae_tiling_arg(p) + R"(
+          vae_tiling_arg(p) + ")" + R"(
     return {image = image}
 }
 )";
