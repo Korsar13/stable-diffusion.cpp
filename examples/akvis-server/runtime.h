@@ -200,10 +200,10 @@ private:
 // C++17 returns std::string from path::u8string(); C++20 returns std::u8string.
 inline std::string path_to_u8(const std::filesystem::path& p) {
     auto s = p.u8string();
-    if constexpr (std::is_same_v<std::decay_t<decltype(s)>, std::u8string>) {
-        return std::string(reinterpret_cast<const char*>(s.data()), s.size());
-    } else {
+    if constexpr (std::is_same_v<std::decay_t<decltype(s)>, std::string>) {
         return s;
+    } else {
+        return std::string(reinterpret_cast<const char*>(s.data()), s.size());
     }
 }
 

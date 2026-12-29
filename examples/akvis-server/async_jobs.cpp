@@ -275,7 +275,7 @@ bool handle_img_gen_request(AkvisServerRuntime& runtime,
         out["kind"]     = "img_gen";
         out["status"]   = async_job_status_name(job->status);
         out["created"]  = job->created_at;
-        out["poll_url"] = poll_url + job->id;
+        out["poll_url"] = std::string{"/akvis/v1/job/"} + job->id;
 
         res.status = 202;
         res.set_content(out.dump(), "application/json");

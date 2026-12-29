@@ -244,7 +244,24 @@ void register_akvis_api_endpoints(httplib::Server& svr, AkvisServerRuntime& runt
     });
 
     svr.Post("/akvis/v1/img_gen", [rt](const httplib::Request& req, httplib::Response& res) {
-        handle_img_gen_request(*rt, req, res, "/akvis/v1/status/");
+        handle_img_gen_request(*rt, req, res);
+    });
+
+    svr.Get(R"(/akvis/v1/jobs/([A-Za-z0-9_\.\-]+))", [rt](const httplib::Request& req, httplib::Response& res) {
+        AkvisJobManager& manager = *rt->job_mgr;
+        std::lock_guard<std::mutex> lock(manager.mtx);
+        purge_expired_jobs(manager);
+
+        std::string job_id = req.matches[1];
+        auto job           = manager.job_by_id(job_id);
+        if (!job) {
+            res.status = 404;
+            res.set_content(R"({"error":"job not found"})", "application/json");
+            return;
+        }
+
+        res.status = 200;
+        res.set_content(make_async_job_json(manager, *job).dump(), "application/json");
     });
 
     svr.Get("/akvis/v1/reload", [rt](const httplib::Request&, httplib::Response& res) {
