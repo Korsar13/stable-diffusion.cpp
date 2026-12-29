@@ -149,6 +149,14 @@ uint64_t ipa_cache_key(const std::string& adapter, const std::string& vision, co
 
 void dgl_generation_progress_cb(const sd_generation_progress_t* progress, void* data) {
     auto* job = static_cast<AkvisJob*>(data);
+    LOG_DEBUG("job %s progress: stage=%s detail=%s pass=%d completed=%lld/%lld unit=%s",
+              job->id.c_str(),
+              progress->stage,
+              progress->detail,
+              progress->sample_pass,
+              (long long)progress->completed,
+              (long long)progress->total,
+              progress->unit);
     akvis_update_progress(*job,
                           progress->stage,
                           progress->detail,
