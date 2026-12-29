@@ -44,16 +44,21 @@ static json akvis_status(AkvisJobManager& mgr, const AkvisJob& job) {
     j["start_pos"] = job.start_pos;
     j["queued"]    = as_string(std::chrono::system_clock::from_time_t(job.created_at / 1000));
     switch (job.status) {
-        case AkvisJobStatus::Queued:
+        case AkvisJobStatus::Queued: {
             j["state"] = "queued";
             j["pos"]   = -1;
-            for (int i = 0, n = (int)mgr.queue.size(); i < n; ++i) {
-                if (mgr.queue[i] == job.id) {
-                    j["pos"] = i;
+            int pos    = 0;
+            for (const auto& entry : mgr.jobs) {
+                if (entry->id == job.id) {
+                    j["pos"] = pos;
                     break;
+                }
+                if (entry->status == AkvisJobStatus::Queued) {
+                    ++pos;
                 }
             }
             break;
+        }
         case AkvisJobStatus::Generating: {
             std::lock_guard<std::mutex> lock(job.progress_mutex);
             j["state"]  = "run";
@@ -172,36 +177,34 @@ void register_akvis_api_endpoints(httplib::Server& svr, AkvisServerRuntime& runt
             std::lock_guard<std::mutex> lock(manager.mtx);
 
             json j;
+            // Expired jobs are removed from the queue outright; the field is kept
+            // empty for response-shape compatibility.
+            j["expired"] = json::array();
+
             json r = json::array();
-            for (const auto& [k, v] : manager.expired_jobs) {
-                r.push_back(k);
-            }
-            j["expired"] = r;
-            r.clear();
-            for (const auto& x : manager.queue) {
-                r.push_back(x);
+            for (const auto& job : manager.jobs) {
+                if (job->status == AkvisJobStatus::Queued) {
+                    r.push_back(job->id);
+                }
             }
             j["queue"] = r;
 
             json c = json::array();
             json d = json::array();
             json f = json::array();
-            for (const auto& [k, v] : manager.jobs) {
-                if (!v) {
-                    continue;
-                }
-                switch (v->status) {
+            for (const auto& job : manager.jobs) {
+                switch (job->status) {
                     case AkvisJobStatus::Completed:
-                        d.push_back(k);
+                        d.push_back(job->id);
                         break;
                     case AkvisJobStatus::Cancelled:
-                        c.push_back(k);
+                        c.push_back(job->id);
                         break;
                     case AkvisJobStatus::Failed:
-                        f.push_back(k);
+                        f.push_back(job->id);
                         break;
                     case AkvisJobStatus::Generating:
-                        j["generation"] = k;
+                        j["generation"] = job->id;
                         break;
                     case AkvisJobStatus::Queued:
                         break;
@@ -224,20 +227,15 @@ void register_akvis_api_endpoints(httplib::Server& svr, AkvisServerRuntime& runt
         AkvisJobManager& manager = *rt->job_mgr;
         std::lock_guard<std::mutex> lock(manager.mtx);
         purge_expired_jobs(manager);
-        auto it = manager.jobs.find(job_id);
-        if (it == manager.jobs.end()) {
-            if (manager.expired_jobs.find(job_id) != manager.expired_jobs.end()) {
-                res.status = 410;
-                res.set_content(R"({"error":"job expired"})", "application/json");
-            } else {
-                res.status = 404;
-                res.set_content(R"({"error":"job not found"})", "application/json");
-            }
+        auto job = manager.job_by_id(job_id);
+        if (!job) {
+            res.status = 404;
+            res.set_content(R"({"error":"job not found"})", "application/json");
             return;
         }
 
         res.status = 200;
-        res.set_content(akvis_status(manager, *it->second).dump(), "application/json");
+        res.set_content(akvis_status(manager, *job).dump(), "application/json");
     });
 
     svr.Get("/akvis/v1/cancel/:id", [rt](const httplib::Request& req, httplib::Response& res) {

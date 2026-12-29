@@ -4,11 +4,9 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
-#include <deque>
 #include <memory>
 #include <mutex>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 #include "runtime.h"
@@ -61,9 +59,9 @@ class AkvisJobManager {
 public:
     std::mutex mtx;
     std::condition_variable cv;
-    std::deque<std::string> queue;  // job ids, front runs first
-    std::unordered_map<std::string, std::shared_ptr<AkvisJob>> jobs;
-    std::unordered_map<std::string, int64_t> expired_jobs;  // id -> expiry timestamp (ms)
+    // Single queue in arrival order holding queued, generating and finished jobs;
+    // finished jobs are removed once their TTL expires.
+    std::vector<std::shared_ptr<AkvisJob>> jobs;
     bool stop                     = false;
     size_t max_pending_jobs       = 64;
     int64_t completed_ttl_seconds = 600;
@@ -74,7 +72,6 @@ public:
 
 void purge_expired_jobs(AkvisJobManager& manager);
 size_t count_pending_jobs(const AkvisJobManager& manager);
-bool cancel_queued_job(AkvisJobManager& manager, AkvisJob& job);
 json make_async_job_json(const AkvisJobManager& manager, const AkvisJob& job);
 
 // Progress updates; safe from the DGL progress callback thread (which is the worker itself).

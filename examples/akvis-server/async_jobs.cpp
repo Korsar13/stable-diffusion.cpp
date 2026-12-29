@@ -34,23 +34,19 @@ const char* async_job_status_name(AkvisJobStatus status) {
 }
 
 std::shared_ptr<AkvisJob> AkvisJobManager::job_by_id(const std::string& id) {
-    auto it = jobs.find(id);
-    return it == jobs.end() ? nullptr : it->second;
+    for (const auto& job : jobs) {
+        if (job->id == id) {
+            return job;
+        }
+    }
+    return nullptr;
 }
 
 void purge_expired_jobs(AkvisJobManager& manager) {
     const int64_t now = unix_timestamp_now_ms();
 
-    for (auto it = manager.expired_jobs.begin(); it != manager.expired_jobs.end();) {
-        if (it->second <= now) {
-            it = manager.expired_jobs.erase(it);
-        } else {
-            ++it;
-        }
-    }
-
     for (auto it = manager.jobs.begin(); it != manager.jobs.end();) {
-        const auto& job = it->second;
+        const auto& job = *it;
         if (job->completed_at == 0) {
             ++it;
             continue;
@@ -60,8 +56,7 @@ void purge_expired_jobs(AkvisJobManager& manager) {
                                   ? manager.completed_ttl_seconds
                                   : manager.failed_ttl_seconds;
         if (now - job->completed_at >= ttl_seconds * 1000) {
-            manager.expired_jobs[job->id] = now + std::max<int64_t>(ttl_seconds, 60) * 1000;
-            it                            = manager.jobs.erase(it);
+            it = manager.jobs.erase(it);
         } else {
             ++it;
         }
@@ -70,9 +65,9 @@ void purge_expired_jobs(AkvisJobManager& manager) {
 
 size_t count_pending_jobs(const AkvisJobManager& manager) {
     size_t pending = 0;
-    for (const auto& entry : manager.jobs) {
-        if (entry.second->status == AkvisJobStatus::Queued ||
-            entry.second->status == AkvisJobStatus::Generating) {
+    for (const auto& job : manager.jobs) {
+        if (job->status == AkvisJobStatus::Queued ||
+            job->status == AkvisJobStatus::Generating) {
             ++pending;
         }
     }
@@ -107,24 +102,6 @@ void akvis_finish_job_progress(AkvisJob& job) {
     job.progress.finished = std::chrono::steady_clock::now();
 }
 
-bool cancel_queued_job(AkvisJobManager& manager, AkvisJob& job) {
-    auto new_end = std::remove(manager.queue.begin(), manager.queue.end(), job.id);
-    if (new_end == manager.queue.end()) {
-        return false;
-    }
-
-    manager.queue.erase(new_end, manager.queue.end());
-    job.cancel_requested.store(true);
-    job.status       = AkvisJobStatus::Cancelled;
-    job.completed_at = unix_timestamp_now_ms();
-    job.result_images_b64.clear();
-    job.result_parameters = json(nullptr);
-    job.error_code        = "cancelled";
-    job.error_message     = "job cancelled by client";
-    akvis_finish_job_progress(job);
-    return true;
-}
-
 json make_async_job_json(const AkvisJobManager& manager, const AkvisJob& job) {
     json result;
     result["id"]               = job.id;
@@ -156,13 +133,15 @@ json make_async_job_json(const AkvisJobManager& manager, const AkvisJob& job) {
 
     if (job.status == AkvisJobStatus::Queued) {
         size_t position = 1;
-        for (const auto& queued_id : manager.queue) {
-            if (queued_id == job.id) {
-                result["queue_position"] = position;
+        for (const auto& entry : manager.jobs) {
+            if (entry->id == job.id) {
                 break;
             }
-            ++position;
+            if (entry->status == AkvisJobStatus::Queued) {
+                ++position;
+            }
         }
+        result["queue_position"] = position;
     }
 
     if (job.status == AkvisJobStatus::Completed) {
@@ -201,37 +180,29 @@ void do_cancel_job(AkvisJobManager& manager, const std::string& job_id, httplib:
     std::lock_guard<std::mutex> lock(manager.mtx);
     purge_expired_jobs(manager);
 
-    auto it = manager.jobs.find(job_id);
-    if (it == manager.jobs.end()) {
-        if (manager.expired_jobs.find(job_id) != manager.expired_jobs.end()) {
-            res.status = 410;
-            res.set_content(R"({"error":"job expired"})", "application/json");
-        } else {
-            res.status = 404;
-            res.set_content(R"({"error":"job not found"})", "application/json");
-        }
+    auto job = manager.job_by_id(job_id);
+    if (!job) {
+        res.status = 404;
+        res.set_content(R"({"error":"job not found"})", "application/json");
         return;
     }
 
-    auto& job = *it->second;
-    if (job.status == AkvisJobStatus::Queued) {
-        if (!cancel_queued_job(manager, job)) {
-            res.status = 409;
-            res.set_content(R"({"error":"job queue state changed before cancellation"})", "application/json");
-            return;
-        }
-        res.status = 200;
-        res.set_content(make_async_job_json(manager, job).dump(), "application/json");
-        return;
-    }
-
-    if (job.status == AkvisJobStatus::Generating) {
+    if (job->status == AkvisJobStatus::Queued) {
+        job->cancel_requested.store(true);
+        job->status       = AkvisJobStatus::Cancelled;
+        job->completed_at = unix_timestamp_now_ms();
+        job->result_images_b64.clear();
+        job->result_parameters = json(nullptr);
+        job->error_code        = "cancelled";
+        job->error_message     = "job cancelled by client";
+        akvis_finish_job_progress(*job);
+    } else if (job->status == AkvisJobStatus::Generating) {
         // The worker polls this flag and requests cooperative DGL cancellation.
-        job.cancel_requested.store(true);
+        job->cancel_requested.store(true);
     }
 
     res.status = 200;
-    res.set_content(make_async_job_json(manager, job).dump(), "application/json");
+    res.set_content(make_async_job_json(manager, *job).dump(), "application/json");
 }
 
 AkvisAddJobResult akvis_add_job(AkvisServerRuntime& runtime,
@@ -241,19 +212,24 @@ AkvisAddJobResult akvis_add_job(AkvisServerRuntime& runtime,
     std::lock_guard<std::mutex> lock(manager.mtx);
     purge_expired_jobs(manager);
 
-    if (manager.jobs.count(request.id)) {
-        return AkvisAddJobResult::DuplicateId;
+    int start_pos = 0;
+    for (const auto& existing : manager.jobs) {
+        if (existing->id == request.id) {
+            return AkvisAddJobResult::DuplicateId;
+        }
+        if (existing->status == AkvisJobStatus::Queued) {
+            ++start_pos;
+        }
     }
     if (count_pending_jobs(manager) >= manager.max_pending_jobs) {
         return AkvisAddJobResult::QueueFull;
     }
 
-    auto job           = std::make_shared<AkvisJob>();
-    job->id            = request.id;
-    job->start_pos     = (int)manager.queue.size();
-    job->req           = std::move(request);
-    manager.jobs[job->id] = job;
-    manager.queue.push_back(job->id);
+    auto job       = std::make_shared<AkvisJob>();
+    job->id        = request.id;
+    job->start_pos = start_pos;
+    job->req       = std::move(request);
+    manager.jobs.push_back(job);
     manager.cv.notify_one();
     job_out = std::move(job);
     return AkvisAddJobResult::Ok;
@@ -467,26 +443,30 @@ void async_job_worker(AkvisServerRuntime& runtime) {
         std::shared_ptr<AkvisJob> job;
         {
             std::unique_lock<std::mutex> lock(manager.mtx);
-            manager.cv.wait(lock, [&]() { return manager.stop || !manager.queue.empty(); });
-
-            if (manager.stop && manager.queue.empty()) {
-                break;
-            }
+            manager.cv.wait(lock, [&]() {
+                if (manager.stop) {
+                    return true;
+                }
+                return std::any_of(manager.jobs.begin(), manager.jobs.end(), [](const auto& entry) {
+                    return entry->status == AkvisJobStatus::Queued;
+                });
+            });
 
             purge_expired_jobs(manager);
-            if (manager.queue.empty()) {
+
+            for (const auto& entry : manager.jobs) {
+                if (entry->status == AkvisJobStatus::Queued) {
+                    job = entry;
+                    break;
+                }
+            }
+            if (!job) {
+                if (manager.stop) {
+                    break;
+                }
                 continue;
             }
 
-            const std::string job_id = manager.queue.front();
-            manager.queue.pop_front();
-
-            auto it = manager.jobs.find(job_id);
-            if (it == manager.jobs.end()) {
-                continue;
-            }
-
-            job             = it->second;
             job->status     = AkvisJobStatus::Generating;
             job->started_at = unix_timestamp_now_ms();
             akvis_update_progress(*job, "waiting");
@@ -499,11 +479,6 @@ void async_job_worker(AkvisServerRuntime& runtime) {
 
         {
             std::lock_guard<std::mutex> lock(manager.mtx);
-            auto it = manager.jobs.find(job->id);
-            if (it == manager.jobs.end()) {
-                continue;
-            }
-
             job->completed_at = unix_timestamp_now_ms();
             akvis_finish_job_progress(*job);
             if (job->cancel_requested.load()) {

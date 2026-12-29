@@ -21,20 +21,15 @@ void register_sdcpp_api_endpoints(httplib::Server& svr, AkvisServerRuntime& runt
         purge_expired_jobs(manager);
 
         std::string job_id = req.matches[1];
-        auto it            = manager.jobs.find(job_id);
-        if (it == manager.jobs.end()) {
-            if (manager.expired_jobs.find(job_id) != manager.expired_jobs.end()) {
-                res.status = 410;
-                res.set_content(R"({"error":"job expired"})", "application/json");
-            } else {
-                res.status = 404;
-                res.set_content(R"({"error":"job not found"})", "application/json");
-            }
+        auto job           = manager.job_by_id(job_id);
+        if (!job) {
+            res.status = 404;
+            res.set_content(R"({"error":"job not found"})", "application/json");
             return;
         }
 
         res.status = 200;
-        res.set_content(make_async_job_json(manager, *it->second).dump(), "application/json");
+        res.set_content(make_async_job_json(manager, *job).dump(), "application/json");
     });
 
     svr.Post(R"(/sdcpp/v1/jobs/([A-Za-z0-9_\.\-]+)/cancel)", [rt](const httplib::Request& req, httplib::Response& res) {
