@@ -2,13 +2,16 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <csignal>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <iostream>
 #include <random>
 #include <sstream>
 #include <thread>
@@ -213,6 +216,158 @@ public:
     JobCancellationMonitor(const JobCancellationMonitor&)            = delete;
     JobCancellationMonitor& operator=(const JobCancellationMonitor&) = delete;
 };
+
+void print_cli_usage(const char* argv0) {
+    std::cout << "Usage: " << (argv0 ? argv0 : "akvis-server") << " [options]\n"
+              << "\nServer options (command line overrides config.json):\n"
+              << "  -l, --listen-ip <ip>                listen address (default: 127.0.0.1)\n"
+              << "      --listen-port <port>            listen port (default: 1234)\n"
+              << "      --default-model <name>          workload selected at startup\n"
+              << "      --delay-init | --no-delay-init  defer initialization until first generation\n"
+              << "      --free-after <minutes>          drop the DGL context after N idle minutes (0 disables)\n"
+              << "      --lora-model-dir <path>         LoRA directory; relative paths resolve against models-root-path\n"
+              << "      --max-vram <value>              passed to the DGL context verbatim (default: -0.5)\n"
+              << "      --mmap | --no-mmap              memory-map model files (default: true)\n"
+              << "      --offload-to-cpu | --no-offload-to-cpu\n"
+              << "                                      offload unused weights to CPU (default: true)\n"
+              << "      --models-root-path <path>       root for relative model paths\n"
+              << "      --serve-html-path <path>        HTML file served at the root URL\n"
+              << "      --max-pending-jobs <n>          maximum number of queued jobs (default: 64)\n"
+              << "      --completed-ttl-seconds <n>     retention time for completed jobs (default: 600)\n"
+              << "      --failed-ttl-seconds <n>        retention time for failed/cancelled jobs (default: 600)\n"
+              << "      --log-level <level>             one of [debug, verbose, info, warn, error] (default: warn)\n"
+              << "  -v, --verbose                       equivalent to --log-level verbose\n"
+              << "  -h, --help                          show this help and exit\n"
+              << std::endl;
+}
+
+bool parse_cli_int(const std::string& s, long long& out) {
+    if (s.empty()) {
+        return false;
+    }
+    char* end = nullptr;
+    errno     = 0;
+    long long v = std::strtoll(s.c_str(), &end, 10);
+    if (errno != 0 || end == s.c_str() || *end != '\0') {
+        return false;
+    }
+    out = v;
+    return true;
+}
+
+// Command line arguments override config.json values; applied after parse_config().
+bool parse_cli_args(int argc, const char** argv, AkvisServerRuntime& runtime) {
+    auto& sp   = runtime.server_params;
+    auto& jobs = *runtime.job_mgr;
+
+    int i = 1;
+    while (i < argc) {
+        std::string arg = argv[i++];
+        std::string val;
+        auto need_val = [&](const char* name) -> bool {
+            if (i >= argc) {
+                LOG_ERROR("error: missing value for argument \"%s\"", name);
+                return false;
+            }
+            val = argv[i++];
+            return true;
+        };
+        auto bad_int = [&](const char* name) {
+            LOG_ERROR("error: invalid value for argument \"%s\": \"%s\"", name, val.c_str());
+        };
+
+        if (arg == "-h" || arg == "--help") {
+            print_cli_usage(argc > 0 && argv ? argv[0] : "akvis-server");
+            exit(0);
+        } else if (arg == "-l" || arg == "--listen-ip") {
+            if (!need_val("--listen-ip")) return false;
+            sp.listen_ip = val;
+        } else if (arg == "--listen-port") {
+            long long v = 0;
+            if (!need_val("--listen-port")) return false;
+            if (!parse_cli_int(val, v) || v < 0 || v > 65535) {
+                bad_int("--listen-port");
+                return false;
+            }
+            sp.listen_port = (int)v;
+        } else if (arg == "--default-model") {
+            if (!need_val("--default-model")) return false;
+            sp.default_model = val;
+        } else if (arg == "--delay-init") {
+            sp.delay_init = true;
+        } else if (arg == "--no-delay-init") {
+            sp.delay_init = false;
+        } else if (arg == "--free-after") {
+            long long v = 0;
+            if (!need_val("--free-after")) return false;
+            if (!parse_cli_int(val, v) || v < 0) {
+                bad_int("--free-after");
+                return false;
+            }
+            sp.free_after = (int)v;
+        } else if (arg == "--lora-model-dir") {
+            if (!need_val("--lora-model-dir")) return false;
+            sp.lora_model_dir = val;
+        } else if (arg == "--max-vram") {
+            if (!need_val("--max-vram")) return false;
+            sp.max_vram = val;
+        } else if (arg == "--mmap") {
+            sp.mmap = true;
+        } else if (arg == "--no-mmap") {
+            sp.mmap = false;
+        } else if (arg == "--offload-to-cpu") {
+            sp.offload_to_cpu = true;
+        } else if (arg == "--no-offload-to-cpu") {
+            sp.offload_to_cpu = false;
+        } else if (arg == "--models-root-path") {
+            if (!need_val("--models-root-path")) return false;
+            sp.models_root_path = val;
+        } else if (arg == "--serve-html-path") {
+            if (!need_val("--serve-html-path")) return false;
+            sp.serve_html_path = val;
+        } else if (arg == "--max-pending-jobs") {
+            long long v = 0;
+            if (!need_val("--max-pending-jobs")) return false;
+            if (!parse_cli_int(val, v) || v <= 0) {
+                bad_int("--max-pending-jobs");
+                return false;
+            }
+            jobs.max_pending_jobs = (size_t)v;
+        } else if (arg == "--completed-ttl-seconds") {
+            long long v = 0;
+            if (!need_val("--completed-ttl-seconds")) return false;
+            if (!parse_cli_int(val, v) || v < 0) {
+                bad_int("--completed-ttl-seconds");
+                return false;
+            }
+            jobs.completed_ttl_seconds = v;
+        } else if (arg == "--failed-ttl-seconds") {
+            long long v = 0;
+            if (!need_val("--failed-ttl-seconds")) return false;
+            if (!parse_cli_int(val, v) || v < 0) {
+                bad_int("--failed-ttl-seconds");
+                return false;
+            }
+            jobs.failed_ttl_seconds = v;
+        } else if (arg == "--log-level") {
+            if (!need_val("--log-level")) return false;
+            sd_log_level_t lvl = sp.log_level;
+            if (!parse_log_level(val, lvl)) {
+                LOG_ERROR("error: invalid log level \"%s\", must be one of [debug, verbose, info, warn, error]", val.c_str());
+                return false;
+            }
+            sp.log_level = lvl;
+            log_level    = lvl;  // apply immediately so the rest of startup honors it
+        } else if (arg == "-v" || arg == "--verbose") {
+            sp.log_level = SD_LOG_VERBOSE;
+            log_level    = SD_LOG_VERBOSE;
+        } else {
+            LOG_ERROR("error: unknown argument: %s", arg.c_str());
+            return false;
+        }
+    }
+    return true;
+}
 
 }  // namespace
 
@@ -828,7 +983,7 @@ void AkvisServer::parse_config(const std::string& path) {
     };
 
     std::vector<std::string> known = {"listen-ip", "listen-port", "default-model", "delay-init", "free-after",
-                                      "lora-model-dir", "max-vram", "mmap", "offload-to-cpu"};
+                                      "lora-model-dir", "max-vram", "mmap", "offload-to-cpu", "log-level"};
     for (auto& [k, v] : sec.items()) {
         std::string key = k.starts_with("--") ? k.substr(2) : k;
         if (std::find(known.begin(), known.end(), key) == known.end()) {
@@ -847,6 +1002,15 @@ void AkvisServer::parse_config(const std::string& path) {
     get_str("max-vram", sp.max_vram);
     get_bool("mmap", sp.mmap);
     get_bool("offload-to-cpu", sp.offload_to_cpu);
+    if (auto v = find_key("log-level"); v && v->is_string()) {
+        sd_log_level_t lvl = sp.log_level;
+        if (parse_log_level(v->get<std::string>(), lvl)) {
+            sp.log_level = lvl;
+        } else {
+            LOG_ERROR("invalid log level \"%s\" in config, must be one of [debug, verbose, info, warn, error]",
+                      v->get<std::string>().c_str());
+        }
+    }
 
     std::vector<AkvisWorkload> workloads;
     if (jcfg.contains("models") && jcfg["models"].is_array()) {
@@ -934,6 +1098,13 @@ void AkvisServer::parse_config_and_args() {
 #else
 #error Unexpected platform
 #endif
+
+    // Command line arguments override config.json values.
+    if (!parse_cli_args(argc_, argv_, runtime_)) {
+        print_cli_usage(argc_ > 0 && argv_ ? argv_[0] : "akvis-server");
+        exit(1);
+    }
+    log_level = sp.log_level;
 
     fix_relative_paths();
     LOG_INFO("log_level = %s", log_level_name(log_level));

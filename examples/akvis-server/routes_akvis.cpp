@@ -30,71 +30,6 @@ static void report_server_error_json(httplib::Response& res, const std::string& 
     LOG_ERROR("ERR: %s", msg.c_str());
 }
 
-static inline json j_opt_string(const std::string& s) {
-    if (!s.empty())
-        return json(s);
-    else
-        return json(nullptr);
-}
-
-// AKVIS polling format (state = queued|run|done), kept for frontend compatibility.
-static json akvis_status(AkvisJobManager& mgr, const AkvisJob& job) {
-    json j;
-    j["id"]        = job.id;
-    j["start_pos"] = job.start_pos;
-    j["queued"]    = as_string(std::chrono::system_clock::from_time_t(job.created_at / 1000));
-    switch (job.status) {
-        case AkvisJobStatus::Queued: {
-            j["state"] = "queued";
-            j["pos"]   = -1;
-            int pos    = 0;
-            for (const auto& entry : mgr.jobs) {
-                if (entry->id == job.id) {
-                    j["pos"] = pos;
-                    break;
-                }
-                if (entry->status == AkvisJobStatus::Queued) {
-                    ++pos;
-                }
-            }
-            break;
-        }
-        case AkvisJobStatus::Generating: {
-            std::lock_guard<std::mutex> lock(job.progress_mutex);
-            j["state"]  = "run";
-            j["stage"]  = j_opt_string(job.progress.stage);
-            j["p_step"] = 0;
-            j["p_steps"] = 1;
-            j["p_done"] = job.progress.completed;
-            j["p_total"] = job.progress.total;
-            j["detail"] = j_opt_string(job.detail);
-            j["started"] = as_string(std::chrono::system_clock::from_time_t(job.started_at / 1000));
-            break;
-        }
-        case AkvisJobStatus::Cancelled:
-        case AkvisJobStatus::Failed:
-        case AkvisJobStatus::Completed:
-            j["state"]     = "done";
-            j["started"]   = as_string(std::chrono::system_clock::from_time_t(job.started_at / 1000));
-            j["completed"] = as_string(std::chrono::system_clock::from_time_t(job.completed_at / 1000));
-            if (job.status == AkvisJobStatus::Cancelled) {
-                j["canceled"] = true;
-            }
-            if (job.status == AkvisJobStatus::Failed) {
-                j["error_code"]    = job.error_code;
-                j["error_message"] = job.error_message;
-            }
-            if (!job.detail.empty()) {
-                j["detail"] = job.detail;
-            }
-            break;
-        default:
-            j["state"] = "unknown";
-            break;
-    }
-    return j;
-}
-
 void register_akvis_api_endpoints(httplib::Server& svr, AkvisServerRuntime& runtime) {
     AkvisServerRuntime* rt = &runtime;
 
@@ -235,7 +170,7 @@ void register_akvis_api_endpoints(httplib::Server& svr, AkvisServerRuntime& runt
         }
 
         res.status = 200;
-        res.set_content(akvis_status(manager, *job).dump(), "application/json");
+        res.set_content(make_async_job_json(manager, *job).dump(), "application/json");
     });
 
     svr.Get("/akvis/v1/cancel/:id", [rt](const httplib::Request& req, httplib::Response& res) {
@@ -244,7 +179,7 @@ void register_akvis_api_endpoints(httplib::Server& svr, AkvisServerRuntime& runt
     });
 
     svr.Post("/akvis/v1/img_gen", [rt](const httplib::Request& req, httplib::Response& res) {
-        handle_img_gen_request(*rt, req, res, "/akvis/v1/status/");
+        handle_img_gen_request(*rt, req, res);
     });
 
     svr.Get("/akvis/v1/reload", [rt](const httplib::Request&, httplib::Response& res) {
