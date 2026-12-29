@@ -105,23 +105,26 @@ namespace sd {
         enum sd_vae_format_t vae_format {};
         const char* max_vram{};  // Optional per-device GiB budget for managed weights and runner buffers; 0 uses live free VRAM without an explicit budget
         const char* max_ram{};
-        bool disable_prefetch{};  // Disable asynchronous next-segment weight prefetch
-        bool eager_load{};        // Load all params into the params backend at model-load time instead of lazily on first use
+        bool disable_prefetch{};  // Disable asynchronous weight prefetch
+        bool eager_load{};        // Read params at model-load time into free residency capacity instead of on first use
+        bool run_once{};          // Release each model after its last use in a generation run; read at context creation
         const char* backend{};
         const char* params_backend{};
         const char* split_mode{};  // weight distribution for multi-device modules: layer (default) or row, or per-module assignments e.g. "diffusion=row"
         bool auto_fit{};
+        bool dry_run{};
         const char* rpc_servers{};
         const char* model_args{};
-        bool disable_segmented_compute{};  // Force monolithic graph execution even when automatic graph cutting would fit memory better
-        bool batched_cfg{};                // Run the conditional and unconditional CFG branches in one batched UNet forward when supported
-        float linear_scale{};              // Override linear input scaling; 0 keeps the model default
-        float attn_scale{};                // Override flash-attention K/V scaling; 0 keeps the model default
-        const char* tokenizer{};           // tokenizer.json path or main=FILE,clip-l=FILE,clip-g=FILE assignments; required for PiD and Lens
+        enum sd_segmented_compute_t segmented_compute {};  // auto: memory-based selection; on: force segmented execution when supported; off: monolithic execution
+        bool batched_cfg{};                                // Run the conditional and unconditional CFG branches in one batched UNet forward when supported
+        float linear_scale{};                              // Override linear input scaling; 0 keeps the model default
+        float attn_scale{};                                // Override flash-attention K/V scaling; 0 keeps the model default
+        const char* tokenizer{};                           // tokenizer.json path or main=FILE,clip-l=FILE,clip-g=FILE assignments; required for PiD and Lens
         bool sage_attn{};
         const char* linear_type{};
         int conditioning_cache_size{};   // Maximum cached conditioning entries per context; 0 disables caching (default: 4)
         const char* flash_attn_mode{};   // on/off/auto or module assignments (e.g. "auto,te=off"); NULL/empty honors legacy flags.
+        const char* attn_type{};         // auto/flash/sage/sage1/sage2/sage2++/sage3/int8/sol/spark/off or module assignments (e.g. "auto,diffusion=sol"); when set, flash_attn_mode, flash_attn, diffusion_flash_attn and sage_attn are ignored.
         const char* conv_direct_mode{};  // on/off/auto or diffusion/vae/controlnet assignments; NULL/empty honors legacy flags.
 
         ContextConfig();

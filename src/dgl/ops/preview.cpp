@@ -4,7 +4,6 @@
 
 #include <cstdint>
 
-#include "api/tensor.h"
 #include "core/ggml_tensor_utils.h"
 #include "dgl/models/circular_axes.h"
 #include "dgl/models/diffusion_prediction.h"
@@ -18,7 +17,14 @@
 #include "runtime/latent-preview.h"
 
 namespace sd::dgl::ops {
-    static void preview_image(int step, const Tensor<float>& latents, SDVersion version, preview_t preview_mode, models::VAE* decoder, sd_preview_cb_t step_callback, void* step_callback_data, bool is_noisy) {
+    static Tensor<float> downsample_preview_latent(const Tensor<float>& latents, int factor) {
+        auto shape = latents.shape();
+        shape[0]   = std::max<int64_t>(1, shape[0] / factor);
+        shape[1]   = std::max<int64_t>(1, shape[1] / factor);
+        return sd::ops::interpolate(latents, std::move(shape), sd::ops::InterpolateMode::Bilinear, false, true);
+    }
+
+    static void preview_image(int step, const Tensor<float>& latents, SDVersion version, preview_t preview_mode, models::VAE* decoder, int downsample, RunEvents& events, bool is_noisy) {
         bool is_video           = preview_latent_tensor_is_video(latents);
         uint32_t dim            = is_video ? static_cast<uint32_t>(latents.shape()[3]) : static_cast<uint32_t>(latents.shape()[2]);
         const bool sefi         = sd_version_is_sefi_image(version);
@@ -116,14 +122,20 @@ namespace sd::dgl::ops {
             for (uint32_t i = 0; i < frames; i++) {
                 images[i] = {img_width, img_height, img_channels, data.data() + i * stride};
             }
-            sd::api::preview_images(step_callback, step, frames, images.data(), is_noisy, step_callback_data);
+            events.set_preview(images, is_noisy);
             return;
         }
 
         if (decoder && (preview_mode == PREVIEW_VAE || preview_mode == PREVIEW_TAE)) {
             auto vae_latents = decoder->dit_to_vae_latents(_latents);
-            auto decoded     = decoder->first_stage_model->decode(decoder->n_threads, vae_latents, decoder->vae_tiling_params, is_video,
-                                                                  decoder->circular_x, decoder->circular_y, true);
+            if (vae_latents.empty()) {
+                LOG_ERROR("preview latent conversion failed at step %d", step);
+                return;
+            }
+            if (downsample > 1)
+                vae_latents = downsample_preview_latent(vae_latents, downsample);
+            auto decoded = decoder->first_stage_model->decode(decoder->n_threads, vae_latents, decoder->vae_tiling_params, is_video,
+                                                              decoder->circular_x, decoder->circular_y, true);
             if (decoded.empty()) {
                 LOG_ERROR("preview decode failed at step %d", step);
                 return;
@@ -139,7 +151,7 @@ namespace sd::dgl::ops {
                 pixels.emplace_back(images[i].data, std::free);
             }
 
-            sd::api::preview_images(step_callback, step, frames, images.data(), is_noisy, step_callback_data);
+            events.set_preview(images, is_noisy);
             return;
         }
 
@@ -154,6 +166,7 @@ namespace sd::dgl::ops {
         preview_t mode_;
         bool circular_x_;
         bool circular_y_;
+        int downsample_;
 
         bool selected(const SamplingStep& step) const {
             if (!step.completes_step)
@@ -163,8 +176,7 @@ namespace sd::dgl::ops {
                 return step.index % interval == 0;
             if (interval < 0)
                 return step.index == -static_cast<int64_t>(interval);
-            return step.index == run_.total_steps &&
-                   (run_.events.uses_legacy_preview() || run_.events.preview_info().sample_pass == 1);
+            return step.index == run_.total_steps && run_.events.sample_pass() == 1;
         }
 
         void show(const SamplingStep& step, const Tensor<float>& latent, bool noisy) {
@@ -173,21 +185,19 @@ namespace sd::dgl::ops {
             const auto mode = mode_;
             if (mode == PREVIEW_PROJ) {
                 sd::ParallelScope scope(run_.dit.tensor_executor.get());
-                preview_image(step.index, latent, run_.dit.version(), mode, nullptr,
-                              events.preview_callback(), &events, noisy);
+                preview_image(step.index, latent, run_.dit.version(), mode, nullptr, 1, events, noisy);
             } else {
                 models::Model::ExecutionScope model_scope(*decoder_);
                 model_scope.require_ready();
                 models::CircularAxesScope axes(*decoder_, circular_x_, circular_y_);
-                preview_image(step.index, latent, run_.dit.version(), mode, decoder_.get(),
-                              events.preview_callback(), &events, noisy);
+                preview_image(step.index, latent, run_.dit.version(), mode, decoder_.get(), downsample_, events, noisy);
             }
             events.check_cancelled();
         }
 
     public:
-        PreviewSession(SamplingRun run, std::shared_ptr<models::VAE> decoder, preview_t mode, bool circular_x, bool circular_y)
-            : run_(run), decoder_(std::move(decoder)), mode_(mode), circular_x_(circular_x), circular_y_(circular_y) {}
+        PreviewSession(SamplingRun run, std::shared_ptr<models::VAE> decoder, preview_t mode, bool circular_x, bool circular_y, int downsample)
+            : run_(run), decoder_(std::move(decoder)), mode_(mode), circular_x_(circular_x), circular_y_(circular_y), downsample_(downsample) {}
 
         void before_prediction(const SamplingStep& step, const Tensor<float>& x) override {
             if (!selected(step) || !run_.events.callbacks().noisy)
@@ -204,13 +214,13 @@ namespace sd::dgl::ops {
         }
     };
 
-    PreviewObserver::PreviewObserver(std::shared_ptr<models::VAE> decoder, bool circular_x, bool circular_y)
-        : decoder_(std::move(decoder)), circular_x_(circular_x), circular_y_(circular_y) {}
+    PreviewObserver::PreviewObserver(std::shared_ptr<models::VAE> decoder, bool circular_x, bool circular_y, int downsample)
+        : decoder_(std::move(decoder)), circular_x_(circular_x), circular_y_(circular_y), downsample_(downsample) {}
 
     std::unique_ptr<SamplingObserverSession> PreviewObserver::start(const SamplingRun& run) const {
-        const auto& callbacks = run.events.callbacks();
-        if (callbacks.mode == PREVIEW_NONE || !run.events.preview_callback() || (!callbacks.noisy && !callbacks.denoised))
+        if (!run.events.previews_enabled())
             return {};
-        return std::make_unique<PreviewSession>(run, decoder_, decoder_ ? callbacks.mode : PREVIEW_PROJ, circular_x_, circular_y_);
+        const auto mode = decoder_ ? run.events.callbacks().mode : PREVIEW_PROJ;
+        return std::make_unique<PreviewSession>(run, decoder_, mode, circular_x_, circular_y_, downsample_);
     }
 }  // namespace sd::dgl::ops

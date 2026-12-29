@@ -1,7 +1,9 @@
 #include "routes.h"
 
+#include <algorithm>
 #include <cmath>
 #include <filesystem>
+#include <iterator>
 #include <utility>
 
 #include "async_jobs.h"
@@ -351,7 +353,7 @@ static json make_capabilities_json(ServerRuntime& runtime) {
     result["generation_model_selection"] = true;
     result["media_view"]                 = runtime.svr_params->media_view;
     if (runtime.svr_params->media_view && !runtime.svr_params->output_dir.empty()) {
-        const auto& output  = runtime.models->workspace_file_access.output;
+        const auto& output  = runtime.models->file_access.output;
         auto paths          = json::array({output.generic_u8string()});
         const auto relative = output.lexically_relative(fs::weakly_canonical(fs::current_path()));
         if (!relative.empty())
@@ -367,10 +369,11 @@ static json make_capabilities_json(ServerRuntime& runtime) {
     result["defaults"]         = top_level_defaults;
     result["defaults_by_mode"] = defaults_by_mode;
     result["limits"]           = {
-        {"min_width", 64},
+        {"min_width", k_min_generation_dimension},
         {"max_width", k_max_generation_dimension},
-        {"min_height", 64},
+        {"min_height", k_min_generation_dimension},
         {"max_height", k_max_generation_dimension},
+        {"max_generation_pixels", runtime.svr_params->max_generation_pixels},
         {"max_batch_count", 8},
         {"max_queue_size", manager.max_pending_jobs},
     };
@@ -456,12 +459,35 @@ static bool parse_vid_gen_request(const json& body,
         error_message = "invalid generation parameters";
         return false;
     }
-    return true;
+    return runtime.svr_params->validate_generation_dimensions(params, error_message);
 }
 
 bool parse_native_job_request(const json& body, ServerRuntime& runtime, AsyncGenerationJob& job, std::string& error_message) {
-    return job.kind == AsyncJobKind::VidGen ? parse_vid_gen_request(body, runtime, job.vid_gen, error_message)
-                                            : parse_img_gen_request(body, runtime, job.img_gen, error_message);
+    if (const auto preview = body.find("preview"); preview != body.end()) {
+        const auto* mode  = preview->get_ptr<const std::string*>();
+        const auto& modes = example_options::preview_modes;
+        if (!mode || std::find(std::begin(modes), std::end(modes), *mode) == std::end(modes)) {
+            error_message = "preview must be none, proj, tae or vae";
+            return false;
+        }
+    }
+    if (job.kind != AsyncJobKind::VidGen)
+        return parse_img_gen_request(body, runtime, job.img_gen, error_message);
+    if (!parse_vid_gen_request(body, runtime, job.vid_gen, error_message))
+        return false;
+    // A selected model is only active once the job starts, so its frame count is not known yet.
+    return job.model || decode_native_job_control_video(runtime, job, error_message);
+}
+
+bool decode_native_job_control_video(ServerRuntime& runtime,
+                                     AsyncGenerationJob& job,
+                                     std::string& error_message,
+                                     const sd_ctx_opt_t* model_options) {
+    if (job.kind == AsyncJobKind::VidGen && !job.vid_gen.gen_params.decode_control_video(runtime.sd_ctx, model_options)) {
+        error_message = "invalid control_video";
+        return false;
+    }
+    return true;
 }
 
 static void submit_generation_job(ServerRuntime& runtime, const httplib::Request& req, httplib::Response& res, SDMode mode) {

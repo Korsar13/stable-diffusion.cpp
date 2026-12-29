@@ -1,6 +1,7 @@
 #ifndef __SD_MODEL_DIFFUSION_QWEN_IMAGE_2_1_H__
 #define __SD_MODEL_DIFFUSION_QWEN_IMAGE_2_1_H__
 
+#include "core/dry_run.h"
 #include "core/pe_cache.h"
 #include "model/diffusion/qwen_image.hpp"
 
@@ -211,7 +212,7 @@ namespace Qwen {
             }
             auto attend = [&](ggml_tensor* aq, ggml_tensor* ak, ggml_tensor* av, ggml_tensor* mask) {
                 bool used_flash_attn = false;
-                auto out             = ggml_ext_attention_ext(ctx, aq, ak, av, heads, mask, true, ctx->flash_attn_enabled, 1.f, &used_flash_attn);
+                auto out             = ggml_ext_attention_ext(ctx, aq, ak, av, heads, mask, true, ctx->attn_type, 1.f, &used_flash_attn);
                 if (cache.flash_attn_used != nullptr) {
                     *cache.flash_attn_used &= used_flash_attn;
                 }
@@ -323,10 +324,12 @@ namespace Qwen {
         ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x, ggml_tensor* timestep, ggml_tensor* context, const std::vector<ggml_tensor*>& refs, ggml_tensor* pe, const QwenImage21Layout& layout, const std::vector<ggml_tensor*>& masks, const QwenImage21PrefixCache& cache) {
             auto time = ggml_concat(ctx->ggml_ctx, timestep, ggml_ext_zeros_like(ctx, timestep), 0);
             // Runtime flow timesteps already use the [0, 1000] scale.
-            time               = ggml_ext_timestep_embedding(ctx, time, 256, 10000, 1.f);
-            time               = std::dynamic_pointer_cast<TimestepEmbedding>(blocks["time_text_embed.timestep_embedder"])->forward(ctx, time);
-            time               = ggml_silu(ctx->ggml_ctx, time);
-            auto modulation    = std::dynamic_pointer_cast<Linear>(blocks["modulation.1"])->forward(ctx, time);
+            time = ggml_ext_timestep_embedding(ctx, time, 256, 10000, 1.f);
+            time = std::dynamic_pointer_cast<TimestepEmbedding>(blocks["time_text_embed.timestep_embedder"])->forward(ctx, time);
+            time = ggml_silu(ctx->ggml_ctx, time);
+            sd::ggml_graph_cut::mark_graph_cut(time, "qwen_image_2_1.prelude", "time");
+            auto modulation = std::dynamic_pointer_cast<Linear>(blocks["modulation.1"])->forward(ctx, time);
+            sd::ggml_graph_cut::mark_graph_cut(modulation, "qwen_image_2_1.prelude", "modulation");
             auto mod           = ggml_ext_chunk(ctx, modulation, 4, 0);
             auto img_in        = std::dynamic_pointer_cast<Linear>(blocks["img_in"]);
             ggml_tensor* joint = nullptr;
@@ -489,7 +492,7 @@ namespace Qwen {
                 cache.prefix_length = layout.prefix_length;
                 if (prefix_cache_type != GGML_TYPE_COUNT) {
                     cache.type = prefix_cache_type;
-                } else if (!prefix_cache_auto_f32 && flash_attn_enabled && !sage_attn_enabled &&
+                } else if (!prefix_cache_auto_f32 && attn_type == SDAttentionType::FLASH &&
                            (attn_scale <= 0.f || attn_scale == 1.f)) {
                     cache.type = GGML_TYPE_F16;
                 }
@@ -564,6 +567,10 @@ namespace Qwen {
                 };
                 return restore_trailing_singleton_dims(GGMLRunner::compute(build, n_threads, false), x.dim());
             };
+            std::optional<sd::DryRun::Fallback> fallback;
+            if (cache.mode != QwenImage21PrefixCache::Mode::NONE || has_cache_tensors()) {
+                fallback.emplace();
+            }
             auto result = run(cache);
             if (result.empty() && !flash_attn_used) {
                 // Casting an F16 cache back to F32 cannot recover its original values.
@@ -581,6 +588,7 @@ namespace Qwen {
                 free_cache_ctx_and_buffer();
                 prefix_cache_disabled = true;
                 LOG_WARN("Qwen Image 2.1: insufficient memory for prefix caching; retrying without it for this sampling run");
+                fallback.reset();
                 return run(QwenImage21PrefixCache{});
             }
             if (!result.empty() && cache.mode == QwenImage21PrefixCache::Mode::STORE) {

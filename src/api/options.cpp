@@ -89,7 +89,7 @@ static sd_cache_mode_t parse_cache(const char* text) {
     for (int i = 0; i < 7; ++i)
         if (strcmp(text, names[i]) == 0)
             return static_cast<sd_cache_mode_t>(i);
-    return static_cast<sd_cache_mode_t>(-1);
+    return SD_CACHE_MODE_COUNT;
 }
 
 static sd_vae_format_t parse_vae_format(const char* text) {
@@ -303,7 +303,13 @@ static void add_context_specs(std::vector<ParamSpec>& specs) {
     ctx.boolean("diffusion_conv_direct", &sd::ContextConfig::diffusion_conv_direct);
     ctx.boolean("diffusion_flash_attn", &sd::ContextConfig::diffusion_flash_attn);
     ctx.boolean("disable_prefetch", &sd::ContextConfig::disable_prefetch);
-    ctx.boolean("disable_segmented_compute", &sd::ContextConfig::disable_segmented_compute);
+    ctx.for_operations(Context | Upscaler).boolean("dry_run", &sd::ContextConfig::dry_run);
+    ctx.choice("segmented_compute", &sd::ContextConfig::segmented_compute, str_to_sd_segmented_compute, SD_SEGMENTED_COMPUTE_COUNT);
+    // Deprecated alias for segmented_compute (true -> off, false -> auto), kept so existing
+    // sd_opt_set_bool("disable_segmented_compute", ...) callers keep working.
+    specs.push_back(parameter<bool>("disable_segmented_compute", ParamType::Bool, Context, [](const bool& value, sd::OptConfig& config) {
+        config.context.segmented_compute = value ? SD_SEGMENTED_COMPUTE_OFF : SD_SEGMENTED_COMPUTE_AUTO;
+    }));
     ctx.boolean("eager_load", &sd::ContextConfig::eager_load);
     ctx.array("embeddings", &sd::ContextConfig::embeddings, &sd::ContextConfig::embedding_count);
     ctx.string("embeddings_connectors_path", &sd::ContextConfig::embeddings_connectors_path);
@@ -321,6 +327,7 @@ static void add_context_specs(std::vector<ParamSpec>& specs) {
     ctx.choice("prediction", &sd::ContextConfig::prediction, str_to_prediction, PREDICTION_COUNT, true);
     ctx.choice("rng_type", &sd::ContextConfig::rng_type, str_to_rng_type, RNG_TYPE_COUNT, true);
     ctx.string("rpc_servers", &sd::ContextConfig::rpc_servers);
+    ctx.boolean("run_once", &sd::ContextConfig::run_once);
     ctx.boolean("sage_attn", &sd::ContextConfig::sage_attn);
     ctx.choice("sampler_rng_type", &sd::ContextConfig::sampler_rng_type, str_to_rng_type, RNG_TYPE_COUNT, true);
     ctx.string("split_mode", &sd::ContextConfig::split_mode);
@@ -334,6 +341,14 @@ static void add_context_specs(std::vector<ParamSpec>& specs) {
     ctx.choice("vae_format", &sd::ContextConfig::vae_format, parse_vae_format, SD_VAE_FORMAT_COUNT);
     ctx.choice("wtype", &sd::ContextConfig::wtype, str_to_sd_type, SD_TYPE_COUNT, true);
 
+    auto attn_type = parameter<std::string>(
+        "attn_type", ParamType::String, Context, [](const std::string& value, sd::OptConfig& config) { config.context.attn_type = value.c_str(); });
+    attn_type.valid = [](const ParamValue& value) {
+        SDBackendAssignment assignment;
+        return sd_parse_attn_type_assignment(std::get<std::string>(value), &assignment, nullptr);
+    };
+    attn_type.invalid_reason = "expected auto, flash, sage, sage1, sage2, sage2++, sage3, int8 (i8), sol, spark, off, or module assignments such as auto,diffusion=sol; all sage modes, int8, sol, and spark are diffusion-only";
+    specs.push_back(std::move(attn_type));
     specs.push_back(parameter<std::string>("backend", ParamType::String, Context | Upscaler, [](const std::string& value, sd::OptConfig& config) { config.context.backend = value.c_str(); }));
     specs.push_back(parameter<std::string>("conv_direct_mode", ParamType::String, Context, [](const std::string& value, sd::OptConfig& config) { config.context.conv_direct_mode = value.c_str(); }));
     specs.push_back(parameter<std::string>("diffusion_model_path", ParamType::String, Context, [](const std::string& value, sd::OptConfig& config) { config.context.diffusion_model_path = value.c_str(); }));
@@ -422,7 +437,7 @@ static void add_cache_specs(std::vector<ParamSpec>& specs) {
     cache.integer("cache.max_cached_steps", &sd::CacheConfig::max_cached_steps, INT32_MIN, INT32_MAX);
     cache.integer("cache.max_continuous_cached_steps", &sd::CacheConfig::max_continuous_cached_steps, INT32_MIN, INT32_MAX);
     cache.integer("cache.max_warmup_steps", &sd::CacheConfig::max_warmup_steps, 0, INT32_MAX);
-    cache.choice("cache.mode", &sd::CacheConfig::mode, parse_cache, static_cast<sd_cache_mode_t>(-1));
+    cache.choice("cache.mode", &sd::CacheConfig::mode, parse_cache, SD_CACHE_MODE_COUNT);
     cache.boolean("cache.reset_error_on_compute", &sd::CacheConfig::reset_error_on_compute);
     cache.number("cache.residual_diff_threshold", &sd::CacheConfig::residual_diff_threshold, 0, std::numeric_limits<float>::max());
     cache.number("cache.reuse_threshold", &sd::CacheConfig::reuse_threshold, 0, std::numeric_limits<float>::max());

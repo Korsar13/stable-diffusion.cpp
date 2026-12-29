@@ -7,7 +7,7 @@
 #include <iterator>
 #include <limits>
 
-#include "core/ggml_graph_cut.h"
+#include "core/max_vram.h"
 #include "core/probe/backend_probe.h"
 #include "core/util.h"
 #include "dgl/model_value.h"
@@ -24,7 +24,6 @@ namespace sd::dgl {
         model_execution_.backend_probes       = std::make_shared<BackendProbeCache>();
         model_execution_.family_probes        = std::make_shared<models::FamilyProbeCache>();
         model_execution_.defer_initialization = true;
-        models->set_retain_weights(true);
         models->set_idle_resource_eviction([this] { return evict_idle_resource(); });
     }
 
@@ -96,12 +95,27 @@ namespace sd::dgl {
             if (count == model_execution_.tensor_executor->num_threads())
                 return;
             model_execution_.tensor_executor = std::make_shared<sd::ParallelExecutor>(count);
+        } else if (key == "segmented_compute") {
+            const auto mode = str_to_sd_segmented_compute(value.c_str());
+            if (mode == SD_SEGMENTED_COMPUTE_COUNT)
+                throw std::runtime_error("segmented_compute expects auto, on or off");
+            if (mode == model_execution_.segmented_compute)
+                return;
+            model_execution_.segmented_compute = mode;
+        } else if (key == "disable_segmented_compute") {
+            // Deprecated alias for segmented_compute (true -> off, false -> auto).
+            bool disabled;
+            if (!parse_strict_bool(value, disabled))
+                throw std::runtime_error("disable_segmented_compute expects a boolean");
+            const auto mode = disabled ? SD_SEGMENTED_COMPUTE_OFF : SD_SEGMENTED_COMPUTE_AUTO;
+            if (mode == model_execution_.segmented_compute)
+                return;
+            model_execution_.segmented_compute = mode;
         } else {
             static constexpr std::pair<const char*, bool models::ModelExecutionOptions::*> flags[] = {
                 {"enable_mmap", &models::ModelExecutionOptions::enable_mmap},
                 {"eager_load", &models::ModelExecutionOptions::eager_load},
                 {"disable_prefetch", &models::ModelExecutionOptions::disable_prefetch},
-                {"disable_segmented_compute", &models::ModelExecutionOptions::disable_segmented_compute},
             };
             auto flag = std::find_if(std::begin(flags), std::end(flags), [&](const auto& item) { return key == item.first; });
             if (flag == std::end(flags))
@@ -124,6 +138,9 @@ namespace sd::dgl {
             if (!parse_strict_bool(value, enabled))
                 throw std::runtime_error("embed_metadata expects a boolean");
             embed_metadata = enabled;
+        } else if (key == "log_execution_time") {
+            if (!parse_strict_bool(value, log_execution_time))
+                throw std::runtime_error("log_execution_time expects a boolean");
         } else if (key == "linear_type") {
             SDBackendAssignment assignment;
             std::string error;
@@ -133,16 +150,16 @@ namespace sd::dgl {
         } else if (key == "auto_fit") {
             if (!parse_strict_bool(value, auto_fit_))
                 throw std::runtime_error("auto_fit expects a boolean");
+        } else if (key == "dry_run") {
+            if (!parse_strict_bool(value, dry_run))
+                throw std::runtime_error("dry_run expects a boolean");
         } else if (key == "batched_cfg") {
             bool enabled;
             if (!parse_strict_bool(value, enabled))
                 throw std::runtime_error("batched_cfg expects a boolean");
             batched_cfg = enabled;
-        } else if (key == "console_progress") {
-            if (!parse_strict_bool(value, callbacks.console_progress))
-                throw std::runtime_error("console_progress expects a boolean");
         } else if (key == "max_vram") {
-            ggml_graph_cut::MaxVramAssignment limit;
+            MaxVramAssignment limit;
             std::string error;
             if (!limit.parse(value, &error) || !limit.canonicalize_backend_keys(&error))
                 throw std::runtime_error(error);
@@ -251,7 +268,7 @@ namespace sd::dgl {
         nlohmann::json files    = nlohmann::json::object();
         nlohmann::json bindings = nlohmann::json::array();
         for (const auto& binding : loras->bindings)
-            bindings.push_back({file_key(binding.file->path, files), binding.weight});
+            bindings.push_back({file_key(binding.file->path, files), binding.weight, binding.require_match});
         auto lora_revision = files.dump();
         ResourceKey identity{source.key, nlohmann::json::array({int(loras->mode), std::move(bindings)}).dump()};
 

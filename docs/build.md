@@ -1,5 +1,7 @@
 # Build from scratch
 
+CMake 3.16 or later is required.
+
 ## Get the Code
 
 ```shell
@@ -62,19 +64,15 @@ tree for the compatibility layer's private headers.
 ## WebP and WebM Support
 
 WebP and WebM support are enabled by default. The library links `libwebp`,
-`libwebpdemux` and `libwebm` so DGL `video::load` works through the C API as
-well as CLI and server. WebP input supports static images and animation;
-WebM input supports this project's independent VP8 frames and PCM16 audio.
-No libvpx dependency is required. See [DGL media I/O](dgl.md) for frame-rate
-and codec restrictions.
+`libwebpdemux`, the WebP muxer and `libwebm`. These codecs are shared by
+DGL, the CLI and the server. CMake builds the bundled codecs as static
+libraries even when sd.cpp or ggml is built as a shared library.
 
-The CLI and server also use `libwebp` for WebP images. CLI WebM output reuses
-`libwebp` to encode each frame as VP8 before muxing with `libwebm`. System WebP
-packages must provide the decoder, demuxer and muxer libraries.
-
-DGL `video::encode` supports silent WebM and AVI with PCM16 audio. Requesting
-WebM audio reports an unsupported-encoder error; use `format="avi"` to include
-an audio track.
+The built-in WebM reader handles independent VP8
+frames with Opus audio, and older files with PCM16 audio. The built-in writer
+produces VP8 WebM with mono or stereo Opus audio. AVI supports PCM16 audio.
+See [DGL media input and output](dgl.md#media-input-and-output) for format and
+codec details.
 
 If you do not want WebP/WebM support, you can disable them at configure time:
 
@@ -91,6 +89,39 @@ mkdir build && cd build
 cmake .. -DSD_USE_SYSTEM_WEBP=ON -DSD_USE_SYSTEM_WEBM=ON
 cmake --build . --config Release
 ```
+
+### Opus audio
+
+`SD_OPUS` links `libopus` for WebM audio. It requires `SD_WEBM` and defaults to
+`ON` when the `thirdparty/opus` submodule is initialized. To use a system
+package, add `-DSD_OPUS=ON -DSD_USE_SYSTEM_OPUS=ON` to the CMake command
+above. Setting both options also enables Opus in a build directory that
+previously cached `SD_OPUS=OFF`.
+
+With `SD_OPUS=OFF`, reading Opus tracks or writing WebM with audio requires
+[FFmpeg](dgl.md#ffmpeg-fallback). The built-in reader can still read WebM
+files with PCM16 audio and no codec delay.
+
+When distributing binaries that include `libopus`, include its license notice.
+For bundled builds, use `thirdparty/opus/COPYING`. For system builds, use the
+notice shipped with the package or the `COPYING` file from the matching
+`libopus` source release.
+
+## OpenSSL support
+
+`SD_OPENSSL` defaults to `ON`. CMake detects the OpenSSL 3 development libraries
+and enables DGL HTTPS downloads in `sd-cli` and `sd-server` when available.
+Install OpenSSL before configuring, or set `OPENSSL_ROOT_DIR` if it is in a
+custom location. If OpenSSL is unavailable, CMake warns and builds both
+executables with local model support. Use `-DSD_OPENSSL=OFF` to skip detection.
+
+Windows and macOS release builds use `-DSD_BUILD_BORINGSSL=ON` to fetch and
+statically link BoringSSL. This option needs CMake 3.22 or newer and applies when
+`SD_OPENSSL` is enabled. The macOS package includes both arm64 and x86_64.
+Linux release archives and container images link system OpenSSL 3 statically.
+Containers include the CA certificates used to verify HTTPS connections.
+To build locally against static OpenSSL 3, install the matching development
+libraries and configure with `-DOPENSSL_USE_STATIC_LIBS=TRUE`.
 
 ## Build (CPU only)
 
@@ -114,7 +145,7 @@ cmake --build . --config Release
 
 The sd.cpp SageAttention extension is included when using CUDA with patched
 GGML (`SD_USE_UPSTREAM_GGML=OFF`).
-See [SageAttention](guides/sage_attention.md) for GPU requirements and `--sage-attn` usage.
+See [SageAttention](guides/sage_attention.md) for GPU requirements and `--attn-type sage|sage1|sage2|sage2++|sage3|int8` usage.
 
 This provides GPU acceleration using NVIDIA GPU. Make sure to have the CUDA toolkit installed. You can download it from your Linux distro's package manager (e.g. `apt install nvidia-cuda-toolkit`) or from here: [CUDA Toolkit](https://developer.nvidia.com/cuda-downloads). Recommended to have at least 4 GB of VRAM.
 
@@ -128,6 +159,14 @@ When building GGML from source, sd.cpp's CUDA extensions use the same target
 architectures as GGML, including native GPU detection with `GGML_NATIVE=ON`.
 To select target GPUs explicitly, pass `-DCMAKE_CUDA_ARCHITECTURES=89` (Ada),
 for example, or a quoted list such as `-DCMAKE_CUDA_ARCHITECTURES="80;89"`.
+
+When building GGML from source, sd.cpp defaults `GGML_CUDA_FA_QUANTS` to
+`f16-f16` for CUDA, HIP and MUSA. This keeps FlashAttention enabled and skips
+unused K/V kernels. Quantized model weights and SageAttention are unaffected.
+Existing build directories keep their cached value. Pass
+`-DGGML_CUDA_FA_QUANTS=f16-f16` to adopt the default or
+`-DGGML_CUDA_FA_QUANTS=all` to compile every combination. If the deprecated
+`GGML_CUDA_FA_ALL_QUANTS` option was enabled, set it to `OFF` first.
 
 CUDA extensions use sd.cpp's `thirdparty/cutlass` submodule by default
 for eligible INT8 GEMM and CuTe attention operations. If its headers are missing,
@@ -154,6 +193,8 @@ takes precedence. Non-CUDA builds do not require CUTLASS.
 ## Build with HIPBLAS
 
 Use `-DSD_HIPBLAS=ON` for AMD GPU acceleration through HIP and hipBLAS.
+With patched GGML, compatible RDNA3, RDNA3.5 and RDNA4 targets also include
+[SageAttention and INT8 attention](guides/sage_attention.md#hip).
 Install a compatible AMD GPU driver and the ROCm SDK, including the HIP compiler,
 hipBLAS, rocBLAS, and their development files. See
 [AMD's ROCm installation guide](https://rocm.docs.amd.com/en/latest/install/rocm.html)
@@ -250,6 +291,11 @@ cmake .. -DSD_METAL=ON
 cmake --build . --config Release
 ```
 
+The Metal backend uses its own kernels for IM2COL, which the VAE convolutions
+use, and for large F32 and F16 copies (CONT and casts) in place of ggml's
+Metal kernels. They produce the same values. Set `SD_METAL_IM2COL_DISABLE=1`
+or `SD_METAL_COPY_DISABLE=1` to use ggml's kernels for comparison.
+
 ## Build with Vulkan
 
 Install Vulkan SDK from https://www.lunarg.com/vulkan-sdk/.
@@ -264,6 +310,22 @@ mkdir build && cd build
 cmake .. -DSD_VULKAN=ON
 cmake --build . --config Release
 ```
+
+[SageAttention and INT8 attention](guides/sage_attention.md#vulkan) require
+patched GGML, a `glslc` with `GL_KHR_cooperative_matrix` support and a compatible
+GPU driver. Native FP8 also requires `GL_EXT_float_e4m3` in `glslc` and
+`VK_EXT_shader_float8` with compatible cooperative matrices. Use `-v` to
+check the detected matrix shape and FP8 accumulation modes.
+
+Native BF16 matrix multiplication requires a GPU driver that exposes BF16
+cooperative matrices. ggml compiles its Vulkan shaders on demand with Shaderc.
+The sd.cpp AMD BF16 kernel is compiled at build time and requires a `glslc`
+that supports `GL_EXT_bfloat16`.
+The Linux x86-64 and Windows x64 release builds use Vulkan SDK 1.4.328.1.
+If CMake reports `GL_EXT_bfloat16 unavailable in glslc`, use a fresh build
+directory and pass `-DVulkan_GLSLC_EXECUTABLE="$VULKAN_SDK/bin/glslc"` with
+the SDK environment set up. Check the selected GPU in `sd-cli --list-devices`
+for `bf16: 1`. Builds without native support can still load BF16 weights.
 
 ## Build with OpenCL (for Adreno GPU)
 
@@ -416,6 +478,24 @@ ccache --show-stats
 
 Look for cache hits in the statistics. A normal incremental build with no
 changed files skips compilation and does not produce new cache hits.
+
+If ccache reports `Could not use precompiled header` for C++ compilations,
+add `-DSD_BUILD_PCH=OFF` to your configure command and check the cache again.
+
+### Precompiled header
+
+By default, the stable-diffusion C++ library precompiles the JSON header
+and the project `.hpp` headers in the library source list to speed up
+clean builds. Editing a header used by the PCH rebuilds the PCH and the
+C++ files that use it. To disable it, add `-DSD_BUILD_PCH=OFF` to your
+configure command. SYCL builds skip the PCH because oneAPI 2025.x cannot
+bundle it with `-fsycl`.
+
+To compare uncached clean builds, pass `-DGGML_CCACHE=OFF`,
+`-DCMAKE_C_COMPILER_LAUNCHER=`, and `-DCMAKE_CXX_COMPILER_LAUNCHER=` in both
+configure commands. For CUDA builds, also pass `-DCMAKE_CUDA_COMPILER_LAUNCHER=`.
+The empty values override any compiler launchers saved in a reused build
+directory.
 
 ### MSVC compilation parallelism
 

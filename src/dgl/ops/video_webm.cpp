@@ -5,6 +5,8 @@
 #include <fstream>
 #include <limits>
 
+#include "dgl/ops/media_input.h"
+#include "dgl/ops/opus_audio.h"
 #include "dgl/ops/tensor.h"
 #include "dgl/ops/video_timing.h"
 
@@ -14,25 +16,19 @@
 
 namespace sd::dgl::ops {
     class WebMReader : public mkvparser::IMkvReader {
-        std::ifstream file_;
-        long long size_;
+        MediaInput& input_;
 
     public:
-        explicit WebMReader(const std::filesystem::path& path)
-            : file_(path, std::ios::binary | std::ios::ate) {
-            if (!file_ || file_.tellg() <= 0)
-                throw std::runtime_error("cannot read WebM input");
-            size_ = static_cast<long long>(file_.tellg());
-        }
+        explicit WebMReader(MediaInput& input)
+            : input_(input) {}
         int Read(long long position, long length, unsigned char* buffer) override {
-            if (position < 0 || length < 0 || position > size_ || length > size_ - position)
+            if (position < 0 || length < 0 || uint64_t(position) > input_.size() || uint64_t(length) > input_.size() - uint64_t(position))
                 return -1;
-            file_.clear();
-            file_.seekg(position);
-            return !length || file_.read(reinterpret_cast<char*>(buffer), length) ? 0 : -1;
+            input_.read(uint64_t(position), buffer, size_t(length));
+            return 0;
         }
         int Length(long long* total, long long* available) override {
-            *total = *available = size_;
+            *total = *available = static_cast<long long>(input_.size());
             return 0;
         }
         std::vector<uint8_t> packet(long long position, size_t length) {
@@ -48,10 +44,12 @@ namespace sd::dgl::ops {
     struct WebMPacket {
         long long position;
         long size;
+        int64_t timestamp;
+        int64_t discard_padding;
     };
 
-    VideoReadResult load_webm(const std::filesystem::path& path, size_t max_frames, int64_t fps_num, int64_t fps_den, bool include_audio) {
-        WebMReader reader(path);
+    VideoReadResult decode_webm(MediaInput& input, size_t max_frames, int64_t fps_num, int64_t fps_den, bool include_audio) {
+        WebMReader reader(input);
         mkvparser::EBMLHeader header;
         long long position = 0;
         if (header.Parse(&reader, position) || !header.m_docType ||
@@ -76,18 +74,29 @@ namespace sd::dgl::ops {
                 audio = static_cast<const mkvparser::AudioTrack*>(track);
         }
         if (!video || !video->GetCodecId() || std::strcmp(video->GetCodecId(), "V_VP8"))
-            throw std::runtime_error("WebM input supports independent VP8 keyframes only");
+            throw UnsupportedMedia("WebM input supports independent VP8 keyframes only");
         const auto width = video->GetWidth(), height = video->GetHeight();
         if (width < 1 || width > 16384 || height < 1 || height > 16384)
             throw std::runtime_error("invalid WebM video dimensions");
         const size_t frame_bytes = size_t(width) * size_t(height) * 3;
         int channels = 0, rate = 0;
-        if (audio) {
+#ifdef SD_USE_OPUS
+        std::unique_ptr<OpusTrackDecoder> opus;
+        if (audio && audio->GetCodecId() && !std::strcmp(audio->GetCodecId(), "A_OPUS")) {
+            size_t header_size = 0;
+            const auto* header = audio->GetCodecPrivate(header_size);
+            opus               = std::make_unique<OpusTrackDecoder>(header, header_size, audio->GetCodecDelay(), scale);
+            channels           = opus->channels();
+            rate               = opus_sample_rate;
+        }
+#endif
+        if (audio && !channels) {
             const auto sample_rate = audio->GetSamplingRate();
-            if (!audio->GetCodecId() || std::strcmp(audio->GetCodecId(), "A_PCM/INT/LIT") || audio->GetBitDepth() != 16 ||
-                audio->GetChannels() < 1 || audio->GetChannels() > 32 || !std::isfinite(sample_rate) ||
-                sample_rate < 1000 || sample_rate > 384000 || sample_rate != std::floor(sample_rate) || audio->GetCodecDelay())
-                throw std::runtime_error("WebM audio requires PCM16 without codec delay; use video::load(audio=false) to skip unsupported audio");
+            if (!audio->GetCodecId() || std::strcmp(audio->GetCodecId(), "A_PCM/INT/LIT") || audio->GetBitDepth() != 16 || audio->GetCodecDelay())
+                throw UnsupportedMedia("built-in WebM audio input requires Opus (SD_OPUS=ON) or PCM16 without codec delay; use video::load(audio=false) to skip unsupported audio");
+            if (audio->GetChannels() < 1 || audio->GetChannels() > 32 || !std::isfinite(sample_rate) ||
+                sample_rate < 1000 || sample_rate > 384000 || sample_rate != std::floor(sample_rate))
+                throw std::runtime_error("invalid WebM audio format");
             channels = int(audio->GetChannels());
             rate     = int(sample_rate);
         }
@@ -104,13 +113,19 @@ namespace sd::dgl::ops {
                 if (track == video->GetNumber() || (audio && track == audio->GetNumber())) {
                     const bool visual = track == video->GetNumber();
                     if (block->GetFrameCount() != 1 || (visual && (!block->IsKey() || block->IsInvisible())))
-                        throw std::runtime_error(visual ? "WebM input requires one independent VP8 keyframe per block" : "laced WebM audio is unsupported; use video::load(audio=false)");
+                        throw UnsupportedMedia(visual ? "WebM input requires one independent VP8 keyframe per block" : "laced WebM audio is unsupported; use video::load(audio=false)");
                     const auto& frame    = block->GetFrame(0);
                     const auto timestamp = block->GetTime(cluster);
-                    if (frame.pos < 0 || frame.len <= 0 || timestamp < 0)
+                    if (frame.pos < 0 || frame.len <= 0)
                         throw std::runtime_error("invalid WebM packet");
+                    if (timestamp < 0) {
+                        // GetTime also returns -1 on overflow. Check the raw block offset before falling back.
+                        if (!visual && block->GetTimeCode(nullptr) < -cluster->GetTimeCode())
+                            throw UnsupportedMedia("built-in WebM decoding does not support negative audio timestamps");
+                        throw std::runtime_error("invalid WebM packet");
+                    }
                     if (visual) {
-                        frames.push_back({frame.pos, frame.len});
+                        frames.push_back({frame.pos, frame.len, timestamp, 0});
                         timestamps.push_back(timestamp);
                         last_duration = 0;
                         if (entry->GetKind() == mkvparser::BlockEntry::kBlockGroup) {
@@ -121,7 +136,7 @@ namespace sd::dgl::ops {
                                 last_duration = duration * scale;
                         }
                     } else {
-                        packets.push_back({frame.pos, frame.len});
+                        packets.push_back({frame.pos, frame.len, timestamp, block->GetDiscardPadding()});
                     }
                 }
                 if (cluster->GetNext(entry, entry) < 0)
@@ -130,6 +145,8 @@ namespace sd::dgl::ops {
         }
         if (frames.empty())
             throw std::runtime_error("WebM contains no video frames");
+        if (timestamps.front() != 0)
+            throw UnsupportedMedia("built-in WebM decoding requires video starting at time zero");
         auto declared = video_frame_rate(video->GetFrameRate());
         if (!declared.num && video->GetDefaultDuration())
             declared = video_frame_rate(1000000000.0 / video->GetDefaultDuration());
@@ -163,12 +180,32 @@ namespace sd::dgl::ops {
             }
             auto bytes       = reader.packet(frames[source].position, size_t(frames[source].size));
             int actual_width = 0, actual_height = 0;
-            if (bytes.size() < 10 || (bytes[0] & 1) || bytes[3] != 0x9d || bytes[4] != 0x01 || bytes[5] != 0x2a ||
+            if (!bytes.empty() && (bytes[0] & 1))
+                throw UnsupportedMedia("dependent VP8 frame in WebM input");
+            if (bytes.size() < 10 || bytes[3] != 0x9d || bytes[4] != 0x01 || bytes[5] != 0x2a ||
                 !WebPGetInfo(bytes.data(), bytes.size(), &actual_width, &actual_height) || actual_width != width || actual_height != height ||
                 !WebPDecodeRGBInto(bytes.data(), bytes.size(), destination, frame_bytes, int(width * 3)))
-                throw std::runtime_error("invalid or dependent VP8 frame in WebM input");
+                throw std::runtime_error("invalid VP8 frame in WebM input");
             previous = source;
         }
+#ifdef SD_USE_OPUS
+        if (opus) {
+            const auto requested = std::ceil(static_cast<long double>(sampling.count) * sampling.rate.den * rate / sampling.rate.num);
+            std::vector<float> samples;
+            for (const auto& packet : packets) {
+                if (samples.size() / channels >= requested)
+                    break;
+                opus->decode(reader.packet(packet.position, size_t(packet.size)), packet.timestamp, packet.discard_padding, samples);
+                if (samples.size() / channels > requested)
+                    samples.resize(size_t(requested) * channels);
+                if (samples.size() > media_decode_limit / sizeof(float))
+                    throw std::runtime_error("decoded video audio exceeds 256 MiB; set max_frames");
+            }
+            if (!samples.empty())
+                result.audio = copy_audio({uint32_t(rate), uint32_t(channels), samples.size() / channels, samples.data()});
+            return result;
+        }
+#endif
         if (audio && !packets.empty()) {
             const size_t block_bytes = size_t(channels) * 2;
             uint64_t total           = 0;
@@ -198,8 +235,8 @@ namespace sd::dgl::ops {
 }
 #else
 namespace sd::dgl::ops {
-    VideoReadResult load_webm(const std::filesystem::path&, size_t, int64_t, int64_t, bool) {
-        throw std::runtime_error("WebM video input requires a build with SD_WEBM=ON");
+    VideoReadResult decode_webm(MediaInput&, size_t, int64_t, int64_t, bool) {
+        throw UnsupportedMedia("WebM video input requires a build with SD_WEBM=ON");
     }
 }
 #endif

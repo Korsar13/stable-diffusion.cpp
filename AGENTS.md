@@ -14,7 +14,8 @@ see `CONTRIBUTING.md`.
 
 Before analyzing or modifying the repository:
 
-1. Read this file.
+1. Read this file. If `AGENTS.local.md` exists in the repository root, read
+   and follow its additional instructions for this checkout.
 2. Use `rg` / `rg --files` or directory listing commands to confirm the current
    tree before relying on a path.
 3. Start from `src/` and relevant `docs/` for runtime behavior.
@@ -60,6 +61,8 @@ Current source layout includes:
   serialization helpers.
 * `src/runtime/` - sampling, denoising, guidance, caching, preprocessing, and
   runtime execution helpers.
+* `src/weights/` - weight residency state and reclaim decisions. See the
+  [weight residency internals](docs/development/weights.md).
 * `src/tokenizers/` - tokenizer implementations.
 * `src/conditioning/` - conditioning and prompt-related implementation.
 * `src/extensions/` - optional feature extensions.
@@ -95,7 +98,9 @@ documentation.
 
 * `docs/` - documentation for supported models, build options, behavior, and
   workflows; start from `docs/README.md`.
-* `docs/dgl/` - runnable DGL examples grouped by model.
+* `docs/dgl/` - index and run instructions for DGL examples.
+* `dgl-templates/` - runnable DGL examples grouped by model and shipped as
+  built-in Web UI templates.
 * `docs/models/` - model and component usage guides, including LoRAs, adapters,
   auxiliary models, and model-specific examples.
 * `docs/guides/` - shared usage workflows, configuration, and performance guides.
@@ -140,6 +145,21 @@ DGL guide or examples when a built-in changes behavior.
 Follow `CONTRIBUTING.md` for formatting, naming, PR expectations, dependency
 update policy, and security rules. For tokenizer additions, follow its embedded-data
 allowlist and default to an external `tokenizer.json`.
+
+### Reviewing Optimizations
+
+Follow the guidance on [numeric constants](CONTRIBUTING.md#numeric-constants)
+and [performance optimizations](CONTRIBUTING.md#performance-optimizations).
+
+* Treat user-provided models, commands, and hardware as benchmark cases.
+  Review the full diff for assumptions specific to those cases. Trace new
+  numeric literals, named constants, and helper checks to their source.
+  Check that derived values are computed and fixed limits are justified.
+* If an optimization needs a model-specific exception, explain why
+  the general path is insufficient and get the user's approval before adding it.
+* Include the verification results, remaining model-specific exceptions,
+  and untested configurations in the handoff. Explain new shape restrictions
+  and give the measurements behind tuning thresholds.
 
 ---
 

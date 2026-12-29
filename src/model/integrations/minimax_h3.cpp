@@ -1,5 +1,5 @@
 #include "model/diffusion/minimax_h3.hpp"
-#include "conditioning/conditioner.hpp"
+#include "conditioning/llm_conditioner.h"
 #include "model_build_context.h"
 #include "model_definition.h"
 
@@ -9,13 +9,12 @@ static bool build_minimax_h3(const sd::model_builders::Context& ctx, const Token
     const auto version             = ctx.version;
     const auto& weight_manager     = ctx.weight_manager;
     if (ctx.build_conditioner) {
-        result.conditioner = std::make_shared<LLMEmbedder>(ctx.backends.runtime_backend(SDBackendModule::TE),
-                                                           tensor_storage_map,
-                                                           version,
-                                                           "",
-                                                           true,
-                                                           weight_manager,
-                                                           tokenizers);
+        result.conditioner = sd::make_llm_conditioner(ctx.backends.runtime_backend(SDBackendModule::TE),
+                                                      tensor_storage_map,
+                                                      version,
+                                                      true,
+                                                      weight_manager,
+                                                      tokenizers);
     }
     if (ctx.build_diffusion) {
         result.diffusion = std::make_shared<MiniMaxH3::MiniMaxH3Runner>(ctx.backends.runtime_backend(SDBackendModule::DIFFUSION),
@@ -53,6 +52,8 @@ const std::vector<ModelDefinition>& minimax_h3_definitions() {
             definition.id                               = "minimax_h3_image";
             definition.traits.supports_video_generation = false;
             definition.sampling.default_flow_shift      = 1.f;
+            definition.sampling.default_sample_steps    = 6;
+            definition.sampling.default_txt_cfg         = 1.f;
             result.push_back(std::move(definition));
         }
         {

@@ -4,7 +4,7 @@
 #include <cmath>
 #include <type_traits>
 
-#include "conditioning/conditioner.hpp"
+#include "conditioning/conditioner.h"
 #include "core/rng.hpp"
 #include "dgl/bindings/arguments.h"
 #include "dgl/bindings/audio.h"
@@ -23,7 +23,6 @@
 #include "dgl/ops/prompt.h"
 #include "dgl/ops/sampling.h"
 #include "dgl/ops/vae.h"
-#include "extensions/pulid_embedding.h"
 #include "model/vae/vae.hpp"
 #include "model_definition.h"
 #include "model_loader.h"
@@ -182,9 +181,13 @@ namespace sd::dgl {
     }
 
     Value vae_decode(Values& args, RunState&) {
-        auto& engine = *object<VAE>(args, "vae");
-        auto output  = ops::decode_vae(engine, float_tensor(args, "latent"), vae_options(args));
-        return get_string(args, "dtype") == "f32" ? tensor_value(std::move(output)) : image_to_u8(output);
+        auto& engine    = *object<VAE>(args, "vae");
+        const bool fp32 = get_string(args, "dtype") == "f32";
+        sd::Tensor<uint8_t> packed;
+        auto output = ops::decode_vae(engine, float_tensor(args, "latent"), vae_options(args), fp32 ? nullptr : &packed);
+        if (!packed.empty())
+            return Value::object(make_tensor(std::move(packed)));
+        return fp32 ? tensor_value(std::move(output)) : image_to_u8(output);
     }
 
     Value latent_shape(Values& args, RunState&) {
@@ -257,16 +260,6 @@ namespace sd::dgl {
         const auto& sigmas   = ops::sampling_schedule(sigma_tensor(args, "sigmas"));
         const auto options   = sigmas.size() == 1 ? ops::SamplingOptions{} : sampling_options(args, state.context);
         return tensor_value(ops::sample(input, sigmas, *predictor, rng, options, state.events));
-    }
-
-    Value execute_load_pulid_embedding(Values& args, RunState&) {
-        auto path = get_string(args, "path");
-        require_file_access(path, SD_DGL_FILE_READ);
-        auto result = load_pulid_id_embedding(path.c_str());
-        if (result.empty()) {
-            throw std::runtime_error("cannot load PuLID identity embedding");
-        }
-        return tensor_value(std::move(result));
     }
 
     Value execute_vae_to_dit_latents(Values& args, RunState&) {

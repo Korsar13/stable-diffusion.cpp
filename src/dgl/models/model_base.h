@@ -7,6 +7,7 @@
 #include <optional>
 #include <string>
 
+#include "core/option_types.h"
 #include "core/parallel.h"
 #include "dgl/models/lora.h"
 
@@ -18,10 +19,10 @@ namespace sd::dgl::models {
 
     struct ModelExecutionOptions {
         std::shared_ptr<sd::ParallelExecutor> tensor_executor;
-        bool enable_mmap               = false;
-        bool eager_load                = false;
-        bool disable_prefetch          = false;
-        bool disable_segmented_compute = false;
+        bool enable_mmap                              = false;
+        bool eager_load                               = false;
+        bool disable_prefetch                         = false;
+        enum sd_segmented_compute_t segmented_compute = SD_SEGMENTED_COMPUTE_AUTO;
         std::shared_ptr<BackendProbeCache> backend_probes;
         std::shared_ptr<FamilyProbeCache> family_probes;
         bool defer_initialization = false;
@@ -66,7 +67,7 @@ namespace sd::dgl::models {
         bool has_loras() const;
         lora_apply_mode_t lora_mode() const;
         bool apply_loras();
-        bool prepare_loras(SDVersion version, SDBackendManager& backends, SDBackendModule module, int n_threads, bool immediately);
+        bool prepare_loras(SDVersion version, SDBackendManager& backends, SDBackendModule module, int n_threads, bool merge_weights);
         void reset_loras();
         bool load_weights_eagerly() const;
         // Release the resource while registered tensors and their backends are alive.

@@ -147,7 +147,7 @@ namespace PixArt {
                 auto parts = ggml_ext_chunk(ctx, kv, 2, 0);
                 qkv        = {q, parts[0], parts[1]};
             }
-            auto out = ggml_ext_attention_ext(ctx, qkv[0], qkv[1], qkv[2], num_heads, mask, false, ctx->flash_attn_enabled);
+            auto out = ggml_ext_attention_ext(ctx, qkv[0], qkv[1], qkv[2], num_heads, mask, false, ctx->attn_type);
             return std::dynamic_pointer_cast<Linear>(blocks["proj"])->forward(ctx, out);
         }
     };
@@ -269,6 +269,9 @@ namespace PixArt {
             auto ctx_emb = std::dynamic_pointer_cast<Linear>(blocks["y_embedder.y_proj.fc1"])->forward(ctx, context);
             ctx_emb      = ggml_ext_gelu(ctx, ctx_emb, true);
             ctx_emb      = std::dynamic_pointer_cast<Linear>(blocks["y_embedder.y_proj.fc2"])->forward(ctx, ctx_emb);
+            sd::ggml_graph_cut::mark_graph_cut(emb, "pixart.prelude", "emb");
+            sd::ggml_graph_cut::mark_graph_cut(mod, "pixart.prelude", "mod");
+            sd::ggml_graph_cut::mark_graph_cut(ctx_emb, "pixart.prelude", "ctx_emb");
 
             for (int i = 0; i < config.num_layers; ++i) {
                 auto block = std::dynamic_pointer_cast<PixArtBlock>(blocks["blocks." + std::to_string(i)]);

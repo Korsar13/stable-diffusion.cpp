@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <functional>
 #include <iostream>
+#include <iterator>
 #include <map>
 #include <random>
 #include <regex>
@@ -22,6 +23,7 @@
 #include "common/resource_owners.hpp"
 #include "dgl.h"
 #include "media_input.h"
+#include "metadata_report.h"
 
 namespace fs = std::filesystem;
 
@@ -45,16 +47,17 @@ struct SDCliParams {
 
     sd_log_level_t log_level = SD_LOG_INFO;
     bool convert_name        = false;
+    bool dry_run             = false;
 
     std::string preview_method = "none";
     int preview_interval       = 1;
-    std::string preview_path   = "preview.png";
-    int preview_fps            = 16;
-    bool preview_noisy         = false;
-    bool color                 = false;
-    bool metadata_raw          = false;
-    bool metadata_brief        = false;
-    bool metadata_all          = false;
+    std::string preview_path;
+    int preview_fps     = 16;
+    bool preview_noisy  = false;
+    bool color          = false;
+    bool metadata_raw   = false;
+    bool metadata_brief = false;
+    bool metadata_all   = false;
 
     std::string imatrix_out;
     std::vector<std::string> imatrix_in;
@@ -67,7 +70,7 @@ struct SDCliParams {
         options.string_options = {
             {"-o",
              "--output",
-             "path to write result image to. you can use printf-style %d format specifiers for image sequences (default: ./output.png) (eg. output_%03d.png). Single-file video outputs support .avi, .webm, and animated .webp",
+             "path to write result image to. you can use printf-style %d format specifiers for image sequences (default: ./output.png) (eg. output_%03d.png). Single-file video outputs support .avi, .webm, animated .webp, and .mp4 (FFmpeg)",
              0,
              &output_path},
             {"",
@@ -82,7 +85,7 @@ struct SDCliParams {
              &metadata_format},
             {"",
              "--preview-path",
-             "path to write preview image to (default: ./preview.png). For image generation, the filename can have %03d placeholder for sequential numbering. Multi-frame previews support .avi, .webm, and animated .webp",
+             "preview output path (default: preview.png for one frame, preview.avi for multiple frames). Image paths can use %03d for sequential numbering. Multi-frame previews support .avi, .webm, animated .webp, and .mp4 (FFmpeg)",
              0,
              &preview_path},
             {"",
@@ -103,11 +106,15 @@ struct SDCliParams {
              &output_begin_idx},
             {"",
              "--compression-quality",
-             "compression quality of video and JPEG / WebP images (90 by default)",
+             "compression quality of video and JPEG / WebP images (90 by default, 100 for lossless WebP images)",
              &compression_quality},
         };
 
         options.bool_options = {
+            {"",
+             "--dry-run",
+             "measure model memory and exit without inference or output files (img_gen, vid_gen, upscale, dgl)",
+             true, &dry_run},
             {"",
              "--convert-name",
              "convert tensor name (for convert mode)",
@@ -158,10 +165,26 @@ struct SDCliParams {
         };
 
         auto on_preview_arg = [&](int argc, const char** argv, int index) {
-            if (++index >= argc) {
+            if (++index >= argc || argv[index][0] == '-') {
+                LOG_ERROR("--preview requires a value");
                 return -1;
             }
-            preview_method = argv[index];
+            std::string value      = argv[index];
+            const auto preview_end = std::end(previews_str);
+            if (std::find(std::begin(previews_str), preview_end, value) == preview_end) {
+                std::transform(value.begin(), value.end(), value.begin(), [](unsigned char c) {
+                    return static_cast<char>(std::tolower(c));
+                });
+                if (value == "on" || value == "true" || value == "yes" || value == "1") {
+                    value = "on";
+                } else if (value == "off" || value == "false" || value == "no" || value == "0") {
+                    value = "off";
+                } else {
+                    LOG_ERROR("invalid value '%s' for --preview", argv[index]);
+                    return -1;
+                }
+            }
+            preview_method = value;
             return 1;
         };
 
@@ -186,7 +209,7 @@ struct SDCliParams {
              on_mode_arg},
             {"",
              "--preview",
-             std::string("preview method. must be one of the following [") + previews_str[0] + ", " + previews_str[1] + ", " + previews_str[2] + ", " + previews_str[3] + "] (default is " + previews_str[0] + ")",
+             std::string("preview method, one of [") + previews_str[0] + ", " + previews_str[1] + ", " + previews_str[2] + ", " + previews_str[3] + "] (default " + previews_str[0] + "). In DGL mode, use on to enable or off to disable.",
              on_preview_arg},
             {"-h",
              "--help",
@@ -212,6 +235,14 @@ struct SDCliParams {
     }
 
     bool validate() {
+        if (dry_run && mode != IMG_GEN && mode != VID_GEN && mode != UPSCALE && mode != DGL) {
+            LOG_ERROR("--dry-run requires img_gen, vid_gen, upscale or dgl mode");
+            return false;
+        }
+        if (dry_run && mode == DGL && (dgl.script_path.empty() || dgl.check_only)) {
+            LOG_ERROR("--dry-run requires --script in DGL mode and cannot be combined with --check");
+            return false;
+        }
         if (mode == DGL) {
             return dgl.validate();
         }
@@ -341,18 +372,21 @@ std::string format_frame_idx(std::string pattern, int frame_idx) {
 
 int continuous_preview_counter = 0;
 
-void step_callback(int step, int frame_count, const sd_tensor_t* const* tensors, bool is_noisy, void* data) {
+static void preview_progress(const sd_generation_progress_t* progress, void* data) noexcept try {
+    if (strcmp(progress->stage, "sampling") != 0 || !progress->stage_data)
+        return;
+    const auto& sampling   = *static_cast<const sd_sampling_progress_t*>(progress->stage_data);
+    const auto* cli_params = static_cast<const SDCliParams*>(data);
+    const auto& frames     = cli_params->preview_noisy ? sampling.noisy : sampling.denoised;
+    const int frame_count  = frames.frame_count;
+    if (frame_count == 0)
+        return;
     std::vector<SDImage> views;
     for (int i = 0; i < frame_count; ++i)
-        views.push_back(tensor_image_view(tensors[i]));
+        views.push_back(tensor_image_view(frames.frames[i]));
     SDImage* image = views.data();
-    (void)step;
-    (void)is_noisy;
-    SDCliParams* cli_params = (SDCliParams*)data;
-    // is_noisy is set to true if the preview corresponds to noisy latents, false if it's denoised latents
-    // unused in this app, it will either be always noisy or always denoised here
     if (frame_count == 1) {
-        fs::path path = fs::u8path(cli_params->preview_path);
+        fs::path path = fs::u8path(cli_params->preview_path.empty() ? "preview.png" : cli_params->preview_path);
         if (encoded_image_format_from_path(path.u8string()) == EncodedImageFormat::UNKNOWN)
             path += ".png";
         if (std::regex_search(path.u8string(), format_specifier_regex))
@@ -367,11 +401,20 @@ void step_callback(int step, int frame_count, const sd_tensor_t* const* tensors,
             LOG_ERROR("save preview image to '%s' failed", path.u8string().c_str());
         }
     } else {
-        int fps = cli_params->preview_method == "proj" ? cli_params->preview_fps / 4 : cli_params->preview_fps;
-        if (create_video_from_sd_images(cli_params->preview_path.c_str(), image, frame_count, fps, cli_params->compression_quality) != 0) {
-            LOG_ERROR("save preview video to '%s' failed", cli_params->preview_path.c_str());
+        // DGL preview methods are selected in the script, so the --preview proj slowdown does not apply.
+        const bool proj_slowdown = cli_params->mode != DGL && cli_params->preview_method == "proj";
+        const int fps            = proj_slowdown ? cli_params->preview_fps / 4 : cli_params->preview_fps;
+        auto path                = fs::u8path(cli_params->preview_path.empty() ? "preview.avi" : cli_params->preview_path);
+        auto extension           = path.extension().u8string();
+        std::transform(extension.begin(), extension.end(), extension.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+        if (extension != ".avi" && extension != ".webm" && extension != ".webp" && extension != ".mp4")
+            path.replace_extension(".avi");
+        if (create_video_from_sd_images(path.u8string().c_str(), image, frame_count, fps, cli_params->compression_quality) != 0) {
+            LOG_ERROR("save preview video to '%s' failed", path.u8string().c_str());
         }
     }
+} catch (const std::exception& error) {
+    LOG_ERROR("preview failed: %s", error.what());
 }
 
 static fs::path get_video_audio_sidecar_path(const SDCliParams& cli_params) {
@@ -386,7 +429,7 @@ static fs::path get_video_audio_sidecar_path(const SDCliParams& cli_params) {
             output_format == EncodedImageFormat::PNG ||
             output_format == EncodedImageFormat::WEBP ||
             ext_lower == ".avi" ||
-            ext_lower == ".webm") {
+            ext_lower == ".webm" || ext_lower == ".mp4") {
             base_path.replace_extension();
         }
     }
@@ -429,7 +472,7 @@ bool save_results(const SDCliParams& cli_params,
             output_format == EncodedImageFormat::PNG ||
             output_format == EncodedImageFormat::WEBP ||
             ext_lower == ".avi" ||
-            ext_lower == ".webm") {
+            ext_lower == ".webm" || ext_lower == ".mp4") {
             base_path.replace_extension();
         }
     }
@@ -486,7 +529,7 @@ bool save_results(const SDCliParams& cli_params,
     }
 
     if (cli_params.mode == VID_GEN && num_results > 1) {
-        if (ext_lower != ".avi" && ext_lower != ".webp" && ext_lower != ".webm")
+        if (ext_lower != ".avi" && ext_lower != ".webp" && ext_lower != ".webm" && ext_lower != ".mp4")
             ext = ".avi";
         std::string params = gen_params.embed_image_metadata
                                  ? video_info
@@ -496,8 +539,8 @@ bool save_results(const SDCliParams& cli_params,
         video_path += ext;
         std::string final_ext_lower = ext.u8string();
         std::transform(final_ext_lower.begin(), final_ext_lower.end(), final_ext_lower.begin(), ::tolower);
-        const bool mux_audio = generated_audio != nullptr && (final_ext_lower == ".avi" || final_ext_lower == ".webm");
-        if (create_video_from_sd_images(video_path.u8string().c_str(), results.data(), num_results, gen_params.fps.value(), cli_params.compression_quality, mux_audio ? generated_audio : nullptr, params) == 0) {
+        const bool mux_audio = generated_audio != nullptr && (final_ext_lower == ".avi" || final_ext_lower == ".webm" || final_ext_lower == ".mp4");
+        if (create_video_from_sd_images(video_path.u8string().c_str(), results.data(), num_results, gen_params.fps.value(), cli_params.compression_quality, mux_audio ? generated_audio : nullptr, params, results.video_frames()) == 0) {
             LOG_INFO("save result video to '%s'", video_path.u8string().c_str());
             if (generated_audio != nullptr && !mux_audio) {
                 fs::path wav_path = video_path;
@@ -542,29 +585,27 @@ int main(int argc, const char* argv[]) {
     SDGenerationParams gen_params;
     gen_params.seed = 42;
 
-    sd_set_log_callback(sd_log_cb, (void*)&cli_params);
     parse_args(argc, argv, cli_params, ctx_params, gen_params);
+    const LogCallbackRegistration log_callback(sd_log_cb, &cli_params);
 
+    const bool preview_enabled = !cli_params.dry_run && cli_params.preview_method != "none" && cli_params.preview_method != "off";
+    sd_progress_options_t progress_options{
+        true, {cli_params.preview_method.c_str(), cli_params.preview_interval, !cli_params.preview_noisy, cli_params.preview_noisy}};
     if (cli_params.mode == DGL) {
-        return cli_params.dgl.run(ctx_params, gen_params.embed_image_metadata);
+        if (preview_enabled && cli_params.preview_method != "on")
+            LOG_WARN("DGL previews use the method selected by the script. Use --preview on to enable previews without this warning.");
+        // A decoder supplied by the script takes precedence over projection.
+        progress_options.preview.mode = "tae";
+        return cli_params.dgl.run(ctx_params, gen_params.embed_image_metadata, cli_params.dry_run,
+                                  preview_enabled ? preview_progress : nullptr, &cli_params, progress_options, log_callback);
     }
 
     if (cli_params.mode == METADATA) {
-        uint32_t flags = 0;
-        if (cli_params.metadata_format == "json")
-            flags |= SD_METADATA_READ_JSON;
-        if (cli_params.metadata_raw)
-            flags |= SD_METADATA_READ_RAW;
-        if (cli_params.metadata_brief)
-            flags |= SD_METADATA_READ_BRIEF;
-        if (cli_params.metadata_all)
-            flags |= SD_METADATA_READ_STRUCTURAL;
-        const auto* output = sd_read_metadata(cli_params.image_path.c_str(), flags);
-        if (!output) {
-            LOG_ERROR("%s", sd_get_last_error());
+        const auto output = read_media_metadata(cli_params.image_path, cli_params.metadata_format,
+                                                cli_params.metadata_raw, cli_params.metadata_brief, cli_params.metadata_all);
+        if (!output)
             return 1;
-        }
-        print_utf8(stdout, output);
+        print_utf8(stdout, output->c_str());
         return 0;
     }
 
@@ -573,31 +614,8 @@ int main(int argc, const char* argv[]) {
         return 1;
     }
 
-    if (cli_params.mode == VID_GEN || gen_params.video_frames > 4) {
-        size_t last_dot_pos   = cli_params.preview_path.find_last_of(".");
-        std::string base_path = cli_params.preview_path;
-        std::string file_ext  = "";
-        if (last_dot_pos != std::string::npos) {  // filename has extension
-            base_path = cli_params.preview_path.substr(0, last_dot_pos);
-            file_ext  = cli_params.preview_path.substr(last_dot_pos);
-            std::transform(file_ext.begin(), file_ext.end(), file_ext.begin(), ::tolower);
-        }
-        if (file_ext == ".png") {
-            cli_params.preview_path = base_path + ".avi";
-        }
-    }
     if (gen_params.fps)
         cli_params.preview_fps = *gen_params.fps;
-
-    if (sd_set_preview_callback(step_callback,
-                                cli_params.preview_method.c_str(),
-                                cli_params.preview_interval,
-                                !cli_params.preview_noisy,
-                                cli_params.preview_noisy,
-                                (void*)&cli_params) != SD_STATUS_OK) {
-        LOG_ERROR("%s", sd_get_last_error());
-        return 1;
-    }
 
     LOG_VERBOSE("version: %s", version_string().c_str());
     LOG_VERBOSE("%s", sd_get_system_info());
@@ -605,7 +623,7 @@ int main(int argc, const char* argv[]) {
     LOG_DEBUG("%s", ctx_params.to_string().c_str());
     LOG_DEBUG("%s", gen_params.to_string().c_str());
 
-    if (!cli_params.imatrix_out.empty()) {
+    if (!cli_params.dry_run && !cli_params.imatrix_out.empty()) {
         if (fs::exists(fs::u8path(cli_params.imatrix_out)) &&
             std::find(cli_params.imatrix_in.begin(), cli_params.imatrix_in.end(), cli_params.imatrix_out) == cli_params.imatrix_in.end()) {
             LOG_WARN("imatrix file '%s' already exists and will be overwritten", cli_params.imatrix_out.c_str());
@@ -643,6 +661,7 @@ int main(int argc, const char* argv[]) {
                                                ctx_params.n_threads.value_or(0),
                                                loras.empty() ? nullptr : loras.data(),
                                                (int)loras.size());
+        log_callback.flush();
         if (!success) {
             LOG_ERROR("convert '%s'/'%s' to '%s' failed",
                       ctx_params.model_path.c_str(),
@@ -674,8 +693,8 @@ int main(int argc, const char* argv[]) {
         std::vector<float> samples;
         uint32_t sample_rate = 0;
         uint32_t channels    = 0;
-        if (!load_wav_from_file(path, samples, sample_rate, channels)) {
-            LOG_ERROR("load WAV audio from '%s' failed", path.c_str());
+        if (!load_audio_from_file(path, samples, sample_rate, channels)) {
+            LOG_ERROR("load audio from '%s' failed", path.c_str());
             return false;
         }
         audio.reset(std::move(samples), sample_rate, channels);
@@ -745,20 +764,9 @@ int main(int argc, const char* argv[]) {
         }
     }
 
-    VideoInput control_video_input;
-    if (!gen_params.control_video_path.empty()) {
-        gen_params.control_frames.clear();
-        if (fs::is_directory(fs::u8path(gen_params.control_video_path))) {
-            if (!load_images_from_dir(gen_params.control_video_path,
-                                      gen_params.control_frames,
-                                      gen_params.video_frames.value_or(0)))
-                return 1;
-        } else if (!load_video_input(gen_params.control_video_path, gen_params.fps.value_or(16),
-                                     gen_params.video_frames.value_or(0), false, control_video_input)) {
-            return 1;
-        }
-    }
-
+    // A single generation run needs no component cache; each model is released after its last use.
+    if (cli_params.mode == VID_GEN || (cli_params.mode == IMG_GEN && gen_params.batch_count.value_or(1) <= 1))
+        ctx_params.run_once = true;
     SDOptPtr sd_ctx_params = ctx_params.to_context_opt();
 
     SDImageVec results;
@@ -770,10 +778,21 @@ int main(int argc, const char* argv[]) {
         num_results = 1;
         results.push_back(gen_params.init_image.release());
     } else {
+        if (cli_params.dry_run && (!sd_ctx_params || sd_opt_set_bool(sd_ctx_params.get(), "dry_run", true) != SD_STATUS_OK)) {
+            LOG_ERROR("%s", sd_get_last_error());
+            return 1;
+        }
         SDCtxPtr sd_ctx(create_sd_context(sd_ctx_params));
 
         if (sd_ctx == nullptr) {
-            LOG_INFO("sd_ctx_create failed");
+            log_callback.flush();
+            LOG_ERROR("sd_ctx_create failed: %s", sd_get_last_error());
+            return 1;
+        }
+
+        if (preview_enabled &&
+            sd_ctx_set_progress_callback(sd_ctx.get(), preview_progress, &cli_params, &progress_options) != SD_STATUS_OK) {
+            LOG_ERROR("%s", sd_get_last_error());
             return 1;
         }
 
@@ -791,43 +810,70 @@ int main(int argc, const char* argv[]) {
             },
             &prompt_image);
 
+        sd_result_t* generated = nullptr;
         if (cli_params.mode == IMG_GEN) {
-            sd_result_t* generated = nullptr;
             generate_sd_image(sd_ctx.get(), gen_params.to_image_opt(), &generated);
-            results.adopt(generated);
-            num_results = results.count();
         } else if (cli_params.mode == VID_GEN) {
+            VideoInput control_video_input;
+            if (!gen_params.control_video_path.empty()) {
+                // The model aligns the frame count (Wan turns 6 into 9), so read up to the count it generates.
+                const int frames = sd_ctx_get_video_frame_count(sd_ctx.get(), nullptr, gen_params.video_frames.value_or(6));
+                if (frames <= 0) {
+                    LOG_ERROR("invalid video frame count");
+                    return 1;
+                }
+                gen_params.control_frames.clear();
+                if (fs::is_directory(fs::u8path(gen_params.control_video_path))) {
+                    if (!load_images_from_dir(gen_params.control_video_path, gen_params.control_frames, frames))
+                        return 1;
+                } else if (!load_video_input(gen_params.control_video_path, gen_params.fps.value_or(16),
+                                             size_t(frames), false, control_video_input)) {
+                    return 1;
+                }
+            }
             SDOptPtr vid_gen_params = gen_params.to_video_opt();
             if (!vid_gen_params || !set_video_inputs(vid_gen_params.get(), reference_video_inputs, control_video_input.frames.get()))
                 return 1;
-            sd_result_t* generated = nullptr;
-            if (generate_sd_video(sd_ctx.get(), vid_gen_params, &generated)) {
-                gen_params.fps = cli_params.preview_fps = sd_result_get_fps(generated);
-                generated_audio                         = retain_result_audio(generated);
-
-                num_results = sd_result_get_image_count(generated);
-                results.adopt_video(generated);
-                video_info = results.generation_info(0);
-            }
+            generate_sd_video(sd_ctx.get(), vid_gen_params, &generated);
         }
-
-        if (!results) {
+        if (!generated || (!cli_params.dry_run && !sd_result_get_image_count(generated))) {
+            log_callback.flush();
             LOG_ERROR("generate failed: %s", sd_get_last_error());
+            sd_result_free(generated);
             return 1;
+        }
+        if (cli_params.dry_run) {
+            sd_result_free(generated);
+            log_callback.flush();
+            return 0;
+        }
+        if (cli_params.mode == IMG_GEN) {
+            results.adopt(generated);
+            num_results = results.count();
+        } else {
+            gen_params.fps = cli_params.preview_fps = sd_result_get_fps(generated);
+            generated_audio                         = retain_result_audio(generated);
+            results.adopt_video(generated);
+            num_results = results.count();
+            video_info  = results.generation_info(0);
         }
     }
 
     if (ctx_params.esrgan_path.size() > 0 && gen_params.upscale_repeats > 0) {
+        results.release_video_result();
         UpscalerCtxPtr upscaler_ctx(create_sd_upscaler(ctx_params.esrgan_path.c_str(),
                                                        ctx_params.diffusion_conv_direct,
                                                        ctx_params.n_threads,
                                                        gen_params.upscale_tile_size,
                                                        ctx_params.effective_backend.c_str(),
                                                        ctx_params.effective_params_backend.c_str(),
-                                                       ctx_params.linear_type));
+                                                       ctx_params.linear_type,
+                                                       cli_params.dry_run));
 
         if (upscaler_ctx == nullptr) {
             LOG_ERROR("sd_upscaler_create failed");
+            if (cli_params.dry_run)
+                return 1;
         } else {
             for (int i = 0; i < num_results; i++) {
                 if (results[i].data == nullptr) {
@@ -841,6 +887,11 @@ int main(int argc, const char* argv[]) {
                     sd_result_free(upscaled);
                     return 1;
                 }
+                if (cli_params.dry_run) {
+                    sd_result_free(upscaled);
+                    log_callback.flush();
+                    return 0;
+                }
                 const std::string source = sd_result_get_generation_info(upscaled, 0);
                 current_image.reset(take_result_image(upscaled, 0));
                 results.set_generation_info(i, source);
@@ -850,8 +901,13 @@ int main(int argc, const char* argv[]) {
         }
     }
 
+    if (cli_params.dry_run) {
+        LOG_ERROR("no image to measure for upscaling");
+        return 1;
+    }
     if (!video_info.empty() && results.count() > 0)
         video_info = results.generation_info(0);
+    log_callback.flush();
     if (!save_results(cli_params, ctx_params, gen_params, results, num_results, generated_audio, video_info)) {
         free_sd_audio(generated_audio);
         return 1;

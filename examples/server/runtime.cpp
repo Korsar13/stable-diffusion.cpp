@@ -1,5 +1,7 @@
 #include "runtime.h"
 
+#include "common/media_io.h"
+
 #include <algorithm>
 #include <cctype>
 #include <charconv>
@@ -43,31 +45,41 @@ PromptImageCallbackGuard::~PromptImageCallbackGuard() {
     sd_set_prompt_image_callback(ctx_, nullptr, nullptr);
 }
 
-bool validate_server_img_gen_request(const ServerRuntime& runtime,
-                                     const ImgGenJobRequest& request,
-                                     std::string& error_message) {
-    auto within_dimension_limit = [&](double value) {
-        if (!std::isfinite(value) || value > k_max_generation_dimension) {
-            error_message = "generation dimensions must not exceed " + std::to_string(k_max_generation_dimension);
+bool SDSvrParams::validate_generation_dimensions(const SDGenerationParams& params, std::string& error_message) const {
+    auto within_limits = [&](int64_t width, int64_t height) {
+        if (width < 1 || height < 1 || width > k_max_generation_dimension || height > k_max_generation_dimension) {
+            error_message = "generation dimensions must be in the range [1, " + std::to_string(k_max_generation_dimension) + "]";
+            return false;
+        }
+        if (width * height > max_generation_pixels) {
+            error_message = "generation pixel count must not exceed " + std::to_string(max_generation_pixels);
             return false;
         }
         return true;
     };
-    const auto& params = request.gen_params;
-    if ((params.width && !within_dimension_limit(*params.width)) ||
-        (params.height && !within_dimension_limit(*params.height)))
+
+    // Explicit null clears recipe defaults and leaves the core's 512x512 defaults in effect.
+    const int width  = params.width.value_or(512);
+    const int height = params.height.value_or(512);
+    if (!within_limits(width, height))
         return false;
-    if (params.hires_enabled.value_or(false)) {
-        const double width      = params.width.value_or(runtime.default_gen_params->width.value_or(512));
-        const double height     = params.height.value_or(runtime.default_gen_params->height.value_or(512));
-        const double scale      = params.hires_scale.value_or(2.f);
-        const auto target_width = params.hires_width.value_or(0), target_height = params.hires_height.value_or(0);
-        if (!within_dimension_limit(target_width > 0 ? target_width : target_height > 0 ? target_height
-                                                                                        : width * scale) ||
-            !within_dimension_limit(target_height > 0 ? target_height : target_width > 0 ? target_width
-                                                                                         : height * scale))
-            return false;
-    }
+    if (!params.hires_enabled.value_or(false))
+        return true;
+
+    const int target_width  = params.hires_width.value_or(0);
+    const int target_height = params.hires_height.value_or(0);
+    if (target_width || target_height)
+        return within_limits(target_width ? target_width : target_height, target_height ? target_height : target_width);
+
+    const double scale = params.hires_scale.value_or(2.f);
+    return within_limits(std::llround(width * scale), std::llround(height * scale));
+}
+
+bool validate_server_img_gen_request(const ServerRuntime& runtime,
+                                     const ImgGenJobRequest& request,
+                                     std::string& error_message) {
+    if (!runtime.svr_params->validate_generation_dimensions(request.gen_params, error_message))
+        return false;
     if ((!runtime.default_gen_params->ad_model_path.empty() && request.adetailer_enabled) || !request.adetailer_passes.empty()) {
         error_message = "ADetailer requires a DGL script";
         return false;
@@ -127,26 +139,18 @@ std::string normalize_output_format(std::string output_format) {
 }
 
 std::vector<std::string> supported_img_output_formats(bool allow_webp) {
-    std::vector<std::string> formats = {"png", "jpeg"};
-#ifdef SD_USE_WEBP
-    if (allow_webp) {
-        formats.push_back("webp");
-    }
-#else
-    (void)allow_webp;
-#endif
+    auto formats = media_output_formats("image");
+    if (!allow_webp)
+        formats.erase(std::remove(formats.begin(), formats.end(), "webp"), formats.end());
+    if (formats.empty())
+        return {"png", "jpeg"};
     return formats;
 }
 
 std::vector<std::string> supported_vid_output_formats() {
-    std::vector<std::string> formats;
-#ifdef SD_USE_WEBM
-    formats.push_back("webm");
-#endif
-#ifdef SD_USE_WEBP
-    formats.push_back("webp");
-#endif
-    formats.push_back("avi");
+    auto formats = media_output_formats("video");
+    if (formats.empty())
+        return {"avi"};
     return formats;
 }
 
@@ -198,40 +202,11 @@ bool assign_output_options(VidGenJobRequest& request,
     request.output_format      = normalize_output_format(std::move(output_format));
     request.output_compression = std::clamp(output_compression, 0, 100);
 
-    if (request.output_format == "avi") {
+    const auto formats = supported_vid_output_formats();
+    if (std::find(formats.begin(), formats.end(), request.output_format) != formats.end())
         return true;
-    }
-
-    if (request.output_format == "webm") {
-#ifdef SD_USE_WEBM
-        return true;
-#else
-        error_message = valid_vid_output_formats_message();
-        return false;
-#endif
-    }
-
-    if (request.output_format == "webp") {
-#ifdef SD_USE_WEBP
-        return true;
-#else
-        error_message = valid_vid_output_formats_message();
-        return false;
-#endif
-    }
-
     error_message = valid_vid_output_formats_message();
     return false;
-}
-
-std::string video_mime_type(const std::string& output_format) {
-    if (output_format == "webm") {
-        return "video/webm";
-    }
-    if (output_format == "webp") {
-        return "image/webp";
-    }
-    return "video/x-msvideo";
 }
 
 bool runtime_supports_generation_mode(const ServerRuntime& runtime, SDMode mode) {
@@ -301,7 +276,8 @@ ArgOptions SDSvrParams::get_options() {
     ArgOptions options;
 
     options.string_options = {
-        {"-l", "--listen-ip", "server listen ip (default: 127.0.0.1)", 0, &listen_ip},
+        {"-l", "--listen-ip", "server listen ip, or a unix socket path ending in .sock (default: 127.0.0.1)", 0,
+         &listen_ip},
         {"", "--serve-html-path", "path to HTML file to serve at root (optional)", 0, &serve_html_path},
         {"", "--dgl-dir", "Web UI script directory (default: dgl)", 0, &dgl_dir},
         {"", "--output-dir", "directory for DGL writes and output previews (default: <working directory>/output)", 0,
@@ -309,10 +285,13 @@ ArgOptions SDSvrParams::get_options() {
     };
 
     options.int_options = {
-        {"", "--listen-port", "server listen port (default: 1234)", &listen_port},
+        {"", "--listen-port", "server listen port, ignored for unix sockets (default: 8368)", &listen_port},
         {"", "--max-pending-jobs",
          "maximum number of pending async jobs (default: 64)",
          &max_pending_jobs},
+        {"", "--max-generation-pixels",
+         "maximum requested pixels per image or video frame, including hires (default: " + std::to_string(k_default_max_generation_pixels) + ")",
+         &max_generation_pixels},
         {"", "--completed-ttl-seconds",
          "retention time for completed async jobs in seconds (default: 600)",
          &completed_ttl_seconds},
@@ -331,11 +310,6 @@ ArgOptions SDSvrParams::get_options() {
 
     options.manual_options = {
         {"-h", "--help", "show this help message and exit", on_help_arg},
-        {"", "--weight-staging-ttl",
-         "idle seconds before releasing GPU staging copies of RAM weights (-1 disabled, 0 immediate; default: -1)",
-         [this](int argc, const char** argv, int index) {
-             return parse_weight_ttl(argc, argv, index, weight_staging_ttl);
-         }},
         {"", "--weight-residency-ttl",
          "idle seconds before unloading model components from RAM and VRAM (-1 disabled, 0 immediate; default: -1)",
          [this](int argc, const char** argv, int index) {
@@ -349,8 +323,15 @@ ArgOptions SDSvrParams::get_options() {
              return 1;
          }},
     };
+    download.add_options(options);
     add_log_options(options, log_level);
     return options;
+}
+
+bool is_unix_socket_path(const std::string& address) {
+    const std::string suffix = ".sock";
+    return address.size() >= suffix.size() &&
+           address.compare(address.size() - suffix.size(), suffix.size(), suffix) == 0;
 }
 
 bool SDSvrParams::validate() {
@@ -359,13 +340,20 @@ bool SDSvrParams::validate() {
         return false;
     }
 
-    if (listen_port < 0 || listen_port > 65535) {
+    if (!is_unix_socket_path(listen_ip) && (listen_port < 0 || listen_port > 65535)) {
         LOG_ERROR("error: listen_port should be in the range [0, 65535]");
         return false;
     }
 
     if (max_pending_jobs <= 0) {
         LOG_ERROR("error: max_pending_jobs must be greater than 0");
+        return false;
+    }
+
+    constexpr int min_pixels = k_min_generation_dimension * k_min_generation_dimension;
+    constexpr int max_pixels = 64 * 1024 * 1024;  // DGL image::encode pixel limit.
+    if (max_generation_pixels < min_pixels || max_generation_pixels > max_pixels) {
+        LOG_ERROR("error: --max-generation-pixels must be in the range [%d, %d]", min_pixels, max_pixels);
         return false;
     }
 
@@ -396,8 +384,8 @@ std::string SDSvrParams::to_string() const {
         << "  listen_ip: " << listen_ip << ",\n"
         << "  listen_port: \"" << listen_port << "\",\n"
         << "  max_pending_jobs: " << max_pending_jobs << ",\n"
+        << "  max_generation_pixels: " << max_generation_pixels << ",\n"
         << "  completed_ttl_seconds: " << completed_ttl_seconds << ",\n"
-        << "  weight_staging_ttl: " << weight_staging_ttl << ",\n"
         << "  weight_residency_ttl: " << weight_residency_ttl << ",\n"
         << "  serve_html_path: \"" << serve_html_path << "\",\n"
         << "  dgl_dir: \"" << dgl_dir << "\",\n"

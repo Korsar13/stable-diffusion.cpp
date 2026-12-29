@@ -9,27 +9,35 @@
 
 #include <json.hpp>
 #include "common/common.h"
+#include "common/dgl_model_sources.h"
 #include "common/resource_owners.hpp"
 #include "stable-diffusion.h"
 
 using json = nlohmann::json;
+
+constexpr int k_min_generation_dimension      = 64;
+constexpr int k_max_generation_dimension      = 16384;
+constexpr int k_default_max_generation_pixels = 32 * 1024 * 1024;
 
 struct ArgOptions;
 struct SDContextParams;
 struct AsyncJobManager;
 struct ServerModels;
 
+bool is_unix_socket_path(const std::string& address);
+
 struct SDSvrParams {
     std::string listen_ip     = "127.0.0.1";
-    int listen_port           = 1234;
+    int listen_port           = 8368;
     int max_pending_jobs      = 64;
+    int max_generation_pixels = k_default_max_generation_pixels;
     int completed_ttl_seconds = 600;
-    int weight_staging_ttl    = -1;
     int weight_residency_ttl  = -1;
     std::string serve_html_path;
     std::string dgl_dir = "dgl";
     bool media_view = true;
     std::vector<std::string> model_dirs;
+    DGLModelSourceOptions download;
     std::string output_dir;
     std::vector<std::string> api_keys;
     std::string api_key_file;
@@ -41,6 +49,7 @@ struct SDSvrParams {
     ArgOptions get_options();
     void add_access_options(ArgOptions& options, const std::vector<ArgOptions>& groups);
     bool validate();
+    bool validate_generation_dimensions(const SDGenerationParams& params, std::string& error_message) const;
     bool resolve_and_validate();
     std::string to_string() const;
 
@@ -117,8 +126,7 @@ public:
     PromptImageCallbackGuard& operator=(const PromptImageCallbackGuard&) = delete;
 };
 
-constexpr int k_max_generation_dimension = 4096;
-constexpr int k_max_adetailer_steps      = 100;
+constexpr int k_max_adetailer_steps = 100;
 
 bool validate_server_img_gen_request(const ServerRuntime& runtime,
                                      const ImgGenJobRequest& request,
@@ -148,7 +156,6 @@ bool assign_output_options(VidGenJobRequest& request,
                            std::string output_format,
                            int output_compression,
                            std::string& error_message);
-std::string video_mime_type(const std::string& output_format);
 bool runtime_supports_generation_mode(const ServerRuntime& runtime, SDMode mode);
 bool has_current_model(const ServerRuntime& runtime);
 void configure_server_file_access(ServerModels& models, const SDSvrParams& params, const SDContextParams& config);

@@ -14,6 +14,7 @@
 #include <iostream>
 #include <random>
 #include <sstream>
+#include <string_view>
 #include <thread>
 
 #include "async_jobs.h"
@@ -149,18 +150,23 @@ uint64_t ipa_cache_key(const std::string& adapter, const std::string& vision, co
 
 void dgl_generation_progress_cb(const sd_generation_progress_t* progress, void* data) {
     auto* job = static_cast<AkvisJob*>(data);
+    // sample_pass lives in the "sampling" stage payload only; -1 keeps the previous value.
+    const auto* sampling = progress->stage && std::string_view(progress->stage) == "sampling"
+                               ? static_cast<const sd_sampling_progress_t*>(progress->stage_data)
+                               : nullptr;
+    const int sample_pass = sampling ? sampling->sample_pass : -1;
     LOG_DEBUG("job %s progress: stage=%s detail=%s pass=%d completed=%lld/%lld unit=%s",
               job->id.c_str(),
               progress->stage,
               progress->detail,
-              progress->sample_pass,
+              sample_pass,
               (long long)progress->completed,
               (long long)progress->total,
               progress->unit);
     akvis_update_progress(*job,
                           progress->stage,
                           progress->detail,
-                          progress->sample_pass,
+                          sample_pass,
                           progress->completed,
                           progress->total,
                           progress->unit);
@@ -175,12 +181,12 @@ class DglProgressGuard {
 public:
     DglProgressGuard(sd_dgl_ctx_t* ctx, AkvisJob* job) : ctx_(ctx), job_(job) {
         if (job_) {
-            sd_dgl_ctx_set_progress_callback(ctx_, &dgl_generation_progress_cb, job_);
+            sd_dgl_ctx_set_progress_callback(ctx_, &dgl_generation_progress_cb, job_, nullptr);
         }
     }
     ~DglProgressGuard() {
         if (job_) {
-            sd_dgl_ctx_set_progress_callback(ctx_, nullptr, nullptr);
+            sd_dgl_ctx_set_progress_callback(ctx_, nullptr, nullptr, nullptr);
         }
     }
     DglProgressGuard(const DglProgressGuard&)            = delete;
@@ -747,6 +753,14 @@ bool AkvisServerRuntime::reload_config(std::string& error) {
     return true;
 }
 
+static sd_dgl_input_t tensor_input(const char* name, const sd_tensor_t* tensor) {
+    sd_dgl_input_t input{};
+    input.name         = name;
+    input.kind         = SD_DGL_INPUT_TENSOR;
+    input.value.tensor = tensor;
+    return input;
+}
+
 std::vector<std::string> AkvisServerRuntime::generate_and_encode(const AkvisWorkload& workload,
                                                                  AkvisRoute route,
                                                                  AkvisGenerationParams& params,
@@ -772,7 +786,7 @@ std::vector<std::string> AkvisServerRuntime::generate_and_encode(const AkvisWork
     const bool is_ipa = route == AkvisRoute::SdxlIpAdapter;
 
     // Tensor inputs live for the whole call; sd_dgl_run() retains what it needs.
-    std::vector<sd_dgl_tensor_input_t> inputs;
+    std::vector<sd_dgl_input_t> inputs;
     AkvisTensorPtr ipa_reference;
     AkvisTensorPtr control_hint;
 
@@ -793,7 +807,7 @@ std::vector<std::string> AkvisServerRuntime::generate_and_encode(const AkvisWork
             if (it == ipa_cache.end()) {
                 const std::string source = akvis_dgl::make_ipa_tokens_script(dgl_params);
                 LOG_DEBUG("dgl source (%zu bytes):\n%s\n--- end of dgl source ---", source.size(), source.c_str());
-                sd_dgl_tensor_input_t token_inputs[] = {{"reference", ipa_reference.get()}};
+                sd_dgl_input_t token_inputs[] = {tensor_input("reference", ipa_reference.get())};
                 sd_dgl_result_t* result              = nullptr;
                 auto st                              = sd_dgl_run(ctx.get(), source.c_str(), token_inputs, 1, &result);
                 if (st != SD_STATUS_OK || !result) {
@@ -822,8 +836,8 @@ std::vector<std::string> AkvisServerRuntime::generate_and_encode(const AkvisWork
             }
         }
 
-        inputs.push_back({"pos_tokens", tokens->positive});
-        inputs.push_back({"neg_tokens", tokens->negative});
+        inputs.push_back(tensor_input("pos_tokens", tokens->positive));
+        inputs.push_back(tensor_input("neg_tokens", tokens->negative));
 
         if (!workload.control_net.empty()) {
             control_hint = akvis_image_tensor(params.control_image.get());
@@ -831,7 +845,7 @@ std::vector<std::string> AkvisServerRuntime::generate_and_encode(const AkvisWork
                 error_message = "control-net workload requires control_image";
                 return strings;
             }
-            inputs.push_back({"control_image", control_hint.get()});
+            inputs.push_back(tensor_input("control_image", control_hint.get()));
         }
     }
 
@@ -918,7 +932,8 @@ AkvisServer::AkvisServer(int argc, const char** argv, const char* config_path)
     : argc_(argc), argv_(argv), config_(config_path) {
     runtime_.server = this;
     runtime_.job_mgr = std::make_unique<AkvisJobManager>();
-    sd_set_log_callback(akvis_sd_log_cb, nullptr);
+    // false keeps the pre-upstream behavior: the callback runs on the emitting thread.
+    sd_set_log_callback(akvis_sd_log_cb, nullptr, false);
     parse_config_and_args();
     async_worker_ = std::thread(async_job_worker, std::ref(runtime_));
     if (instance_) {

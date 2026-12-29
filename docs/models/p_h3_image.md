@@ -57,24 +57,24 @@ Select optional components when required by your checkpoint or task.
 
 | Example | Description |
 | --- | --- |
-| [Text to image](../dgl/p_h3_image/p-h3-image-txt2img.dgl) | P-H3-Image generation. |
-| [Image editing](../dgl/p_h3_image/p-h3-image-edit.dgl) | Edit a reference image. |
+| [Text to image](../../dgl-templates/p_h3_image/p-h3-image-txt2img.dgl) | P-H3-Image generation. |
+| [Image editing](../../dgl-templates/p_h3_image/p-h3-image-edit.dgl) | Edit with one or more reference images. |
 
 #### Run a script
 
 Edit paths, prompts and settings in the script's `var` block, then run from
-the build directory. Paths inside the script resolve from the working directory.
+the repository root. Paths inside the script resolve from the working directory.
 
 **Windows (PowerShell)**
 
 ```powershell
-.\bin\Release\sd-cli.exe -M dgl --script ..\docs\dgl\p_h3_image\p-h3-image-txt2img.dgl
+.\build\bin\Release\sd-cli.exe -M dgl --script .\dgl-templates\p_h3_image\p-h3-image-txt2img.dgl
 ```
 
 **Linux/macOS**
 
 ```sh
-./bin/sd-cli -M dgl --script ../docs/dgl/p_h3_image/p-h3-image-txt2img.dgl
+./build/bin/sd-cli -M dgl --script dgl-templates/p_h3_image/p-h3-image-txt2img.dgl
 ```
 
 Choose another script from the table to run a different task. Add `--check`
@@ -175,5 +175,9 @@ CLI examples use the [shared path and shell conventions](README.md#example-conve
 ```
 
 Reference images are numbered in argument order as `<Picture 1>`, `<Picture 2>`, and so on. A plain edit instruction gets `Edit <Picture 1>. ` prepended automatically. Prompts starting with `Edit <Picture N>` or `subject_definitions:` are used directly.
+
+Each reference is scaled down independently for Qwen3-VL and the VAE, preserving
+its aspect ratio. Qwen3-VL uses a limit of 1,000,000 pixels and the VAE uses the
+output image area. Both dimensions are rounded to multiples of 32 after scaling.
 
 Use dimensions divisible by 32. The upstream default is 2912 × 2912; smaller canvases reduce memory use. Use CFG 1 and `--sigmas p-h3-image` for the upstream 8-step schedule. Keep the default VAE tiling size of 256 pixels.
