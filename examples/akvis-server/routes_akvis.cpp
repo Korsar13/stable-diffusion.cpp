@@ -43,7 +43,8 @@ static void add_legacy_status_fields(json& j, const AkvisJob& job) {
         j["p_step"]  = 0;
         j["p_steps"] = 1;
         std::lock_guard<std::mutex> lock(job.progress_mutex);
-        j["stage"]   = job.progress.stage.empty() ? json(nullptr) : json(job.progress.stage);
+        // всегда строка: легаси-клиенты отдают stage прямо в fromStdString/get<std::string> и падают на null
+        j["stage"]   = job.progress.stage;
         j["p_done"]  = job.progress.completed;
         j["p_total"] = job.progress.total;
         if (!job.detail.empty()) {
