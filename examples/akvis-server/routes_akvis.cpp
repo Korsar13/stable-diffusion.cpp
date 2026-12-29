@@ -30,6 +30,39 @@ static void report_server_error_json(httplib::Response& res, const std::string& 
     LOG_ERROR("ERR: %s", msg.c_str());
 }
 
+// Older Akvis clients poll /akvis/v1/status/:id and parse the pre-unification
+// format (state = queued|run|done, pos, stage, p_done/p_total/p_step/p_steps).
+// Keep those fields alongside the current ones so both client generations work.
+static void add_legacy_status_fields(json& j, const AkvisJob& job) {
+    const std::string status = j.value("status", std::string{});
+    if (status == "queued") {
+        j["state"] = "queued";
+        j["pos"]   = std::max(0, j.value("queue_position", 1) - 1);
+    } else if (status == "generating") {
+        j["state"]   = "run";
+        j["p_step"]  = 0;
+        j["p_steps"] = 1;
+        std::lock_guard<std::mutex> lock(job.progress_mutex);
+        j["stage"]   = job.progress.stage.empty() ? json(nullptr) : json(job.progress.stage);
+        j["p_done"]  = job.progress.completed;
+        j["p_total"] = job.progress.total;
+        if (!job.detail.empty()) {
+            j["detail"] = job.detail;
+        }
+    } else {
+        j["state"] = "done";
+        if (status == "cancelled") {
+            j["canceled"] = true;
+        } else if (status == "failed") {
+            j["error_code"]    = job.error_code;
+            j["error_message"] = job.error_message;
+        }
+        if (!job.detail.empty()) {
+            j["detail"] = job.detail;
+        }
+    }
+}
+
 void register_akvis_api_endpoints(httplib::Server& svr, AkvisServerRuntime& runtime) {
     AkvisServerRuntime* rt = &runtime;
 
@@ -170,7 +203,9 @@ void register_akvis_api_endpoints(httplib::Server& svr, AkvisServerRuntime& runt
         }
 
         res.status = 200;
-        res.set_content(make_async_job_json(manager, *job).dump(), "application/json");
+        json j = make_async_job_json(manager, *job);
+        add_legacy_status_fields(j, *job);
+        res.set_content(j.dump(), "application/json");
     });
 
     svr.Get("/akvis/v1/cancel/:id", [rt](const httplib::Request& req, httplib::Response& res) {
