@@ -12,7 +12,7 @@ void register_sdcpp_api_endpoints(httplib::Server& svr, AkvisServerRuntime& runt
     AkvisServerRuntime* rt = &runtime;
 
     svr.Post("/sdcpp/v1/img_gen", [rt](const httplib::Request& req, httplib::Response& res) {
-        handle_img_gen_request(*rt, req, res, "/sdcpp/v1/jobs/");
+        handle_img_gen_request(*rt, req, res);
     });
 
     svr.Get(R"(/sdcpp/v1/jobs/([A-Za-z0-9_\.\-]+))", [rt](const httplib::Request& req, httplib::Response& res) {

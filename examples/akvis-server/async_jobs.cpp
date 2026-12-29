@@ -237,8 +237,7 @@ AkvisAddJobResult akvis_add_job(AkvisServerRuntime& runtime,
 
 bool handle_img_gen_request(AkvisServerRuntime& runtime,
                             const httplib::Request& req,
-                            httplib::Response& res,
-                            const std::string& poll_url) {
+                            httplib::Response& res) {
     try {
         if (req.body.empty()) {
             res.status = 400;

@@ -101,9 +101,8 @@ AkvisAddJobResult akvis_add_job(AkvisServerRuntime& runtime,
 // Single worker thread: parses each request body, switches workloads and runs generation.
 void async_job_worker(AkvisServerRuntime& runtime);
 
-// Shared handler for POST /akvis/v1/img_gen and POST /sdcpp/v1/img_gen (routes_akvis.cpp).
-// poll_url is the prefix of the job polling endpoint reported in the 202 response.
+// Shared handler for POST /akvis/v1/img_gen and POST /sdcpp/v1/img_gen; both are
+// interchangeable and report the canonical /akvis/v1/status/ polling URL.
 bool handle_img_gen_request(AkvisServerRuntime& runtime,
                             const httplib::Request& req,
-                            httplib::Response& res,
-                            const std::string& poll_url = "/akvis/v1/status/");
+                            httplib::Response& res);
